@@ -1,0 +1,27 @@
+{
+  "name": "CounterDemo",
+  "classes": [
+    {
+      "name": "Counter",
+      "attributes": [
+        {
+          "name": "total",
+          "type": "int"
+        }
+      ],
+      "operations": [
+        {
+          "name": "sum",
+          "return_type": "int",
+          "parameters": [
+            {
+              "name": "limit",
+              "type": "int"
+            }
+          ],
+          "body": "assign self.total = 0;\nassign i = 0;\nwhile (i < param.limit)\n    i = i + 1;\n    if (i == 2)\n        continue;\n    elif (i > 4)\n        break;\n    else\n        self.total = self.total + i;\n    end if;\nend while;\nreturn self.total;"
+        }
+      ]
+    }
+  ]
+}

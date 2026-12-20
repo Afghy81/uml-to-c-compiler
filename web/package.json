@@ -1,0 +1,13 @@
+{
+  "dependencies": {
+    "@live-codes/clang-wasm": "0.3.0"
+  },
+  "private": true,
+  "scripts": {
+    "start": "python -B server.py",
+    "test": "node test-diagrams.cjs && node test-oal.cjs && python -B -m unittest test_server && node test-browser.cjs",
+    "test-diagrams": "node test-diagrams.cjs",
+    "test-oal": "node test-oal.cjs",
+    "test-browser": "node test-browser.cjs"
+  }
+}
