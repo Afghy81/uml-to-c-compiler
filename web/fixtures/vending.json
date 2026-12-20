@@ -1,0 +1,58 @@
+{
+  "name": "VendingDemo",
+  "classes": [
+    {
+      "name": "Machine",
+      "is_active": true,
+      "attributes": [
+        {
+          "name": "stock",
+          "type": "int",
+          "default": 1
+        }
+      ],
+      "state_machine": {
+        "states": [
+          {
+            "name": "Ready",
+            "id": 0,
+            "is_initial": true
+          },
+          {
+            "name": "Dispensing",
+            "id": 1,
+            "entry": "self.stock = self.stock - 1;"
+          },
+          {
+            "name": "Empty",
+            "id": 2
+          }
+        ],
+        "events": [
+          {
+            "name": "buy",
+            "id": 1
+          },
+          {
+            "name": "finish",
+            "id": 2
+          }
+        ],
+        "transitions": [
+          {
+            "from": "Ready",
+            "event": "buy",
+            "guard": "self.stock > 0",
+            "to": "Dispensing"
+          },
+          {
+            "from": "Dispensing",
+            "event": "finish",
+            "guard": "self.stock == 0",
+            "to": "Empty"
+          }
+        ]
+      }
+    }
+  ]
+}

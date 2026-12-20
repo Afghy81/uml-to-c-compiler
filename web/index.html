@@ -17,13 +17,16 @@
         </div>
         <div class="actions">
             <button id="openJsonBtn" class="btn btn-secondary">
-                📁 Open JSON
+                📁 Buka Model
             </button>
             <button id="compileBtn" class="btn btn-primary">
-                ▶ Compile / Translate
+                ▶ Compile
             </button>
+            <button id="runBtn" class="btn btn-secondary">Run</button>
+            <button id="buildRunBtn" class="btn btn-primary">Build &amp; Run</button>
+            <button id="stopBtn" class="btn btn-secondary">Stop</button>
             <button id="downloadBtn" class="btn btn-secondary">
-                💾 Download C Code
+                💾 Unduh proyek
             </button>
         </div>
     </div>
@@ -65,12 +68,14 @@
             <!-- ==================== TAB 1: 1. VISUAL (FULL-CANVAS DRAW.IO DIAGRAM & EDITOR) ==================== -->
             <div class="tab-pane active" id="tabVisual" role="tabpanel">
                 <div class="sub-toolbar">
+                    <label>Kelas <select id="diagramClassSelect" class="file-select"></select></label>
+                    <label id="diagramMachineLabel" hidden>Mesin <select id="diagramMachineSelect" class="file-select"></select></label>
                     <div class="sub-view-group">
                         <button class="sub-view-btn active" data-subview="class" id="subViewClassBtn">
                             📦 Class Diagram
                         </button>
                         <button class="sub-view-btn" data-subview="state" id="subViewStateBtn">
-                            🔄 State Machine (<span id="stmTabClassName">VendingMachine</span>)
+                            🔄 State Machine (<span id="stmTabClassName">Pilih kelas</span>)
                         </button>
                         <button class="sub-view-btn" data-subview="action" id="subViewActionBtn">
                             ⚡ Action (OAL)
@@ -231,10 +236,7 @@
                 <span class="panel-title">C OUTPUT</span>
                 <div class="panel-actions">
                     <select id="outputFileSelect" class="file-select">
-                        <option value="Product.h">Product.h</option>
-                        <option value="VendingMachine.h">VendingMachine.h</option>
-                        <option value="main.c">main.c</option>
-                    </select>
+                        </select>
                     <button class="icon-btn" id="copyOutputBtn" title="Copy">
                         📋
                     </button>
@@ -250,6 +252,15 @@
         </div>
     </div>
 
+    <details class="runtime-console" open>
+        <summary>Konsol C</summary>
+        <div class="scenario-controls"><label>Skenario <select id="scenario"></select></label>
+        <label>Argumen atau event <input id="arguments" placeholder="Pisahkan dengan koma" disabled></label>
+        <span id="toolchain" role="status"></span></div>
+        <div class="runtime-logs"><section><strong>Transpilasi</strong><pre id="translationLog"></pre></section>
+        <section><strong>Build Log</strong><pre id="buildLog"></pre></section>
+        <section><strong>Output Program</strong><pre id="programLog"></pre></section></div>
+    </details>
     <div class="status-bar">
         <span id="statusText">Ready</span>
         <span id="statusInfo">Mode: 1. Visual | Draw.io Full-Canvas Ready</span>
@@ -258,9 +269,15 @@
     <input type="file" id="fileInput" accept=".json,.xtuml,.xml,.xmi" multiple style="display: none;">
     <input type="file" id="xmlFileInput" accept=".xml,.xmi" style="display: none;">
 
+    <script src="action-diagram.js"></script>
+    <script src="state-diagram.js"></script>
     <script src="xtuml_parser.js"></script>
+    <script src="oal.js"></script>
+    <script src="relations.js"></script>
     <script src="compiler.js"></script>
     <script src="tests.js"></script>
+    <script src="scenario.js"></script>
+    <script src="build-ui.js"></script>
     <script src="app.js"></script>
     <script src="test-runner.js"></script>
 </body>

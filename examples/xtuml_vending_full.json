@@ -5,7 +5,7 @@
   "enumerations": [
     {
       "name": "MachineState",
-      "values": ["Idle", "CheckStock", "PaymentInitiated", "WaitingPayment", "Dispensing", "OutOfStock", "Error"]
+      "values": ["Idle", "CheckStock", "PaymentInitiated", "WaitingPayment", "WaitingPayment_Failed", "Dispensing", "OutOfStock", "Error"]
     },
     {
       "name": "PaymentStatus",
@@ -28,8 +28,17 @@
         { "attribute_type": "referential_attribute", "attribute_name": "R10_fallbackProduct", "data_type": "inst_ref<Product>", "relationship_id": "R10" }
       ],
       "operations": [
-        "checkStock(): boolean",
-        "reduceStock(quantity: integer): void"
+        {
+          "name": "checkStock",
+          "return_type": "boolean",
+          "body": "return self.stock > 0;"
+        },
+        {
+          "name": "reduceStock",
+          "parameters": [{ "name": "quantity", "type": "integer" }],
+          "return_type": "void",
+          "body": "if (param.quantity > 0 and self.stock >= param.quantity)\n  assign self.stock = self.stock - param.quantity;\nend if;"
+        }
       ],
       "states": []
     },
@@ -47,17 +56,43 @@
         { "attribute_type": "referential_attribute", "attribute_name": "R7_dispenser", "data_type": "inst_ref<Dispenser>", "relationship_id": "R7" }
       ],
       "operations": [
-        "handleSelection(p_productCode: string): boolean",
-        "initiatePayment(): boolean",
-        "verifyPayment(): boolean",
-        "dispenseItem(): void",
-        "cancelOrder(): void",
-        "handleError(): void"
+        {
+          "name": "handleSelection",
+          "parameters": [{ "name": "p_productCode", "type": "string" }],
+          "return_type": "boolean",
+          "body": "select any p from instances of PRD where (selected.productCode == param.p_productCode);\nif (not_empty p)\n  relate self to p across R1;\n  return true;\nelse\n  return false;\nend if;"
+        },
+        {
+          "name": "initiatePayment",
+          "return_type": "boolean",
+          "body": "generate PaymentInitiated() to self;\nreturn true;"
+        },
+        {
+          "name": "verifyPayment",
+          "return_type": "boolean",
+          "body": "select any t related by self->TXN[R3];\nreturn not_empty t and t.status == \"Completed\";"
+        },
+        {
+          "name": "dispenseItem",
+          "return_type": "void",
+          "body": "generate ItemDispensed() to self;"
+        },
+        {
+          "name": "cancelOrder",
+          "return_type": "void",
+          "body": "generate Reset() to self;"
+        },
+        {
+          "name": "handleError",
+          "return_type": "void",
+          "body": "generate Reset() to self;"
+        }
       ],
       "states": [
         {
           "state_id": "1",
           "state_name": "Idle",
+          "entry_action": "assign self.currentState = \"Idle\";",
           "state_event": ["ProductSelected"],
           "next_state": "CheckStock",
           "action": "select any p from instances of PRD where (selected.productCode == rcvd_evt.p_productCode);\nif (not_empty p)\n relate self to p across R1;\nend if;"
@@ -65,51 +100,58 @@
         {
           "state_id": "2",
           "state_name": "CheckStock",
-          "state_event": ["StockEmpty"],
+          "entry_action": "assign self.currentState = \"CheckStock\";\nselect any p related by self->PRD[R1];\nif (not_empty p and p.stock > 0)\n  generate VM3:PaymentInitiated() to self;\nelse\n  generate VM2:StockEmpty() to self;\nend if;",
+          "state_event": [],
           "next_state": "OutOfStock",
-          "action": "select one p related by self->PRD[R1];\nif (p.stock > 0)\n generate VM3:PaymentInitiated() to self;\nelse\n generate VM2:StockEmpty() to self;\nend if;"
+          "action": ""
         },
         {
           "state_id": "3",
           "state_name": "PaymentInitiated",
+          "entry_action": "assign self.currentState = \"PaymentInitiated\";\nselect any p related by self->PRD[R1];\nif (not_empty p)\n  create object instance t of TXN;\n  assign t.amount = p.price;\n  relate self to t across R3;\n  bridge PS::createQR(t_instance:t);\n  LOG::LogInfo(message:\"QR code ready\");\n  generate PaymentInitiated() to self;\nend if;",
           "state_event": ["PaymentInitiated"],
           "next_state": "WaitingPayment",
-          "action": "create object instance t of TXN;\nassign t.amount = p.price;\nrelate self to t across R3;\nPS::createQR(t_instance:t);\nui.showQR();"
+          "action": ""
         },
         {
           "state_id": "4",
           "state_name": "WaitingPayment",
+          "entry_action": "assign self.currentState = \"WaitingPayment\";",
           "state_event": ["PaymentSuccess"],
           "next_state": "Dispensing",
-          "action": "select one t related by self->TXN[R3];\nassign t.status = \"Completed\";\nDSP::activateMotor();\ngenerate VM6:ItemDispensed() to self;"
+          "action": "select any t related by self->TXN[R3];\nif (not_empty t)\n assign t.status = \"Completed\";\n bridge DSP::activateMotor();\n generate VM6:ItemDispensed() to self;\nend if;"
         },
         {
           "state_id": "5",
           "state_name": "WaitingPayment_Failed",
+          "entry_action": "assign self.currentState = \"WaitingPayment_Failed\";\nselect any t related by self->TXN[R3];\nif (not_empty t)\n  unrelate self from t across R3;\n  delete object instance t;\nend if;\nLOG::LogInfo(message:\"Payment failed\");\ngenerate VM5:PaymentFailed() to self;",
           "state_event": ["PaymentFailed"],
           "next_state": "Error",
-          "action": "ui.showError(error_msg:\"Payment failed\");\nunrelate self from t across R3;\ndelete object instance t;\ngenerate VM7:Reset() to self;"
+          "action": ""
         },
         {
           "state_id": "6",
           "state_name": "Dispensing",
+          "entry_action": "assign self.currentState = \"Dispensing\";",
           "state_event": ["ItemDispensed"],
           "next_state": "Idle",
-          "action": "assign p.stock = p.stock - 1;\nIS::updateStock(productCode: p.productCode, newStock: p.stock);\nui.showMessage(message:\"Item dispensed\");\nunrelate self from p across R1;"
+          "action": "select any p related by self->PRD[R1];\nif (not_empty p)\n assign p.stock = p.stock - 1;\n bridge IS::updateStock(productCode:p.productCode, newStock:p.stock);\n unrelate self from p across R1;\nend if;\nLOG::LogInfo(message:\"Item dispensed\");"
         },
         {
           "state_id": "7",
           "state_name": "OutOfStock",
+          "entry_action": "assign self.currentState = \"OutOfStock\";\nselect any p related by self->PRD[R1];\nif (not_empty p)\n  unrelate self from p across R1;\nend if;\nLOG::LogInfo(message:\"Out of stock. Select another item.\");",
           "state_event": ["Reset"],
           "next_state": "Idle",
-          "action": "ui.showMessage(message:\"Out of stock. Select another item.\");\nunrelate self from self->PRD[R1] across R1;"
+          "action": ""
         },
         {
           "state_id": "8",
           "state_name": "Error",
+          "entry_action": "assign self.currentState = \"Error\";\nselect any p related by self->PRD[R1];\nif (not_empty p)\n  unrelate self from p across R1;\nend if;\nselect any t related by self->TXN[R3];\nif (not_empty t)\n  unrelate self from t across R3;\n  delete object instance t;\nend if;\nLOG::LogInfo(message:\"Initializing system. Ready.\");",
           "state_event": ["Reset"],
           "next_state": "Idle",
-          "action": "ui.showMessage(message:\"Initializing system. Ready.\");\nunrelate self from self->PRD[R1] across R1;\nunrelate self from self->TXN[R3] across R3;"
+          "action": ""
         }
       ]
     },
@@ -123,11 +165,11 @@
         { "attribute_type": "descriptive_attribute", "attribute_name": "displayStatus", "data_type": "string" }
       ],
       "operations": [
-        "displayScreen(): void",
-        "receiveInput(): string",
-        "showQR(): void",
-        "showMessage(message: string): void",
-        "showError(error_msg: string): void"
+        { "name": "displayScreen", "return_type": "void", "body": "LOG::LogInfo(message:self.displayStatus);" },
+        { "name": "receiveInput", "return_type": "string", "body": "return self.displayStatus;" },
+        { "name": "showQR", "return_type": "void", "body": "assign self.displayStatus = \"QR code ready\";" },
+        { "name": "showMessage", "parameters": [{ "name": "message", "type": "string" }], "return_type": "void", "body": "assign self.displayStatus = param.message;" },
+        { "name": "showError", "parameters": [{ "name": "error_msg", "type": "string" }], "return_type": "void", "body": "assign self.displayStatus = param.error_msg;" }
       ],
       "states": []
     },
@@ -142,7 +184,7 @@
         { "attribute_type": "descriptive_attribute", "attribute_name": "status", "data_type": "PaymentStatus", "default_value": "Pending" },
         { "attribute_type": "descriptive_attribute", "attribute_name": "timestamp", "data_type": "datetime" }
       ],
-      "operations": ["logTransaction(): void"],
+      "operations": [{ "name": "logTransaction", "return_type": "void", "body": "LOG::LogInfo(message:self.transactionId);" }],
       "states": []
     },
     {
@@ -155,7 +197,7 @@
         { "attribute_type": "descriptive_attribute", "attribute_name": "amount", "data_type": "real" },
         { "attribute_type": "descriptive_attribute", "attribute_name": "status", "data_type": "PaymentStatus", "default_value": "Waiting" }
       ],
-      "operations": ["validateAmount(): boolean"],
+      "operations": [{ "name": "validateAmount", "return_type": "boolean", "body": "return self.amount > 0;" }],
       "states": []
     },
     {
@@ -166,8 +208,13 @@
       "is_external": true,
       "attributes": [],
       "operations": [
-        "createQR(t_instance: inst_ref<Transaction>): void",
-        "validatePayment(): boolean"
+        {
+          "name": "createQR",
+          "parameters": [{ "name": "t_instance", "type": "inst_ref<Transaction>" }],
+          "return_type": "void",
+          "body": "LOG::LogInfo(message:\"Payment QR requested\");"
+        },
+        { "name": "validatePayment", "return_type": "boolean", "body": "return false;" }
       ],
       "states": []
     },
@@ -179,8 +226,13 @@
       "is_external": true,
       "attributes": [],
       "operations": [
-        "getStockStatus(): integer",
-        "updateStock(productCode: string, newStock: integer): void"
+        { "name": "getStockStatus", "return_type": "integer", "body": "return -1;" },
+        {
+          "name": "updateStock",
+          "parameters": [{ "name": "productCode", "type": "string" }, { "name": "newStock", "type": "integer" }],
+          "return_type": "void",
+          "body": "LOG::LogInfo(message:param.productCode);"
+        }
       ],
       "states": []
     },
@@ -191,7 +243,7 @@
       "KL": "DSP",
       "is_external": true,
       "attributes": [],
-      "operations": ["activateMotor(): void"],
+      "operations": [{ "name": "activateMotor", "return_type": "void", "body": "LOG::LogInfo(message:\"Dispenser motor activated\");" }],
       "states": []
     },
     {
@@ -204,7 +256,7 @@
         { "attribute_type": "descriptive_attribute", "attribute_name": "quantitySold", "data_type": "integer" },
         { "attribute_type": "descriptive_attribute", "attribute_name": "unitPriceAtSale", "data_type": "real" }
       ],
-      "operations": ["computeLineTotal(): real"],
+      "operations": [{ "name": "computeLineTotal", "return_type": "real", "body": "return self.quantitySold * self.unitPriceAtSale;" }],
       "states": []
     },
     {
@@ -217,7 +269,10 @@
         { "attribute_type": "descriptive_attribute", "attribute_name": "qrisPayload", "data_type": "string" },
         { "attribute_type": "descriptive_attribute", "attribute_name": "merchantPan", "data_type": "string" }
       ],
-      "operations": ["generateQRIS(): string", "verifyQRIS(): boolean"],
+      "operations": [
+        { "name": "generateQRIS", "return_type": "string", "body": "return self.qrisPayload;" },
+        { "name": "verifyQRIS", "return_type": "boolean", "body": "return self.qrisPayload != \"\";" }
+      ],
       "states": []
     }
   ],

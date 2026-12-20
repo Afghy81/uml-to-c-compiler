@@ -10,6 +10,7 @@ let currentFile = '';
 let activeTab = 'visual';
 let activeVisualSubview = 'class';
 let editingClassIndex = null;
+let selectedClassId = null;
 
 // Editor Zoom State (default 14px, clamped 10px..32px)
 const EDITOR_DEFAULT_FONT_SIZE = 14;
@@ -594,6 +595,7 @@ subViewButtons.forEach(btn => {
         visualSubviewClass.classList.toggle('active', activeVisualSubview === 'class');
         visualSubviewState.classList.toggle('active', activeVisualSubview === 'state');
         visualSubviewAction.classList.toggle('active', activeVisualSubview === 'action');
+        if (activeVisualSubview === 'state') requestAnimationFrame(() => fitViewportToContainer('state'));
         updateZoomReadout();
     });
 });
@@ -1211,7 +1213,7 @@ function renderDrawioClassDiagramSvg(model) {
         const headerFill = isExt ? '#fff2cc' : '#dae8fc';
         const strokeColor = isExt ? '#d6b656' : '#6c8ebf';
 
-        svgParts.push(`<g class="drawio-class-node" data-class-name="${escapeHtml(b.name)}" data-cidx="${b.clsIndex}" transform="translate(${b.x}, ${b.y})">`);
+        svgParts.push(`<g role="button" tabindex="0" aria-pressed="${diagramClassId(model.classes[b.clsIndex]) === selectedClassId}" class="drawio-class-node" data-class-name="${escapeHtml(b.name)}" data-cidx="${b.clsIndex}" transform="translate(${b.x}, ${b.y})">`);
         // Main body background
         svgParts.push(`<rect class="box-main-border" x="0" y="0" width="${b.w}" height="${b.h}" fill="#ffffff" stroke="${strokeColor}" stroke-width="1.5" />`);
         // Header compartment
@@ -1292,201 +1294,55 @@ function summarizeStateAction(rawAction) {
     return summary.length > 0 ? summary : ['// Entry action'];
 }
 
+let selectedMachineKind = 'instance';
+
+function resetDiagramSelection() {
+    selectedClassId = null;
+    selectedMachineKind = 'instance';
+}
+
+function updateDiagramSelector(model) {
+    const cls = resolveDiagramClass(model, selectedClassId);
+    selectedClassId = cls ? diagramClassId(cls) : null;
+    const select = document.getElementById('diagramClassSelect');
+    select.replaceChildren(...(model.classes || []).map(item => new Option(item.name, diagramClassId(item))));
+    select.value = selectedClassId ?? '';
+    select.disabled = !cls;
+    const machines = diagramMachines(cls);
+    if (!machines.some(([kind]) => kind === selectedMachineKind)) selectedMachineKind = machines[0]?.[0] || 'instance';
+    const machineSelect = document.getElementById('diagramMachineSelect');
+    machineSelect.replaceChildren(...machines.map(([kind]) => new Option(kind === 'class' ? 'Kelas' : 'Instance',kind)));
+    machineSelect.value = selectedMachineKind;
+    document.getElementById('diagramMachineLabel').hidden = machines.length < 2;
+    stmTabClassName.textContent = cls?.name || 'Pilih kelas';
+}
+
+function selectDiagramClass(id) {
+    selectedClassId = id;
+    renderVisualWorkspace(window.canonicalXtUmlJson);
+    if (activeVisualSubview === 'state') requestAnimationFrame(() => fitViewportToContainer('state'));
+}
+document.getElementById('diagramClassSelect').addEventListener('change', e => selectDiagramClass(e.target.value));
+document.getElementById('diagramMachineSelect').addEventListener('change', e => {
+    selectedMachineKind = e.target.value;
+    selectDiagramClass(selectedClassId);
+});
+
 function buildDrawioStateMachineData(model) {
-    const classes = model.classes || [];
-    // Prefer VendingMachine if present, else first active class with state_machine
-    const targetCls = classes.find(c => c.name === 'VendingMachine' && c.state_machine) ||
-                      classes.find(c => c.state_machine && (c.state_machine.states || []).length > 0);
-
-    if (!targetCls || !targetCls.state_machine) {
-        return null;
-    }
-
-    if (stmTabClassName) {
-        stmTabClassName.textContent = targetCls.name;
-    }
-
-    const sm = targetCls.state_machine;
-    const rawStates = sm.states || [];
-    const rawTransitions = sm.transitions || [];
-
-    // Separate self-transitions (written inside state box) from external transitions
-    const selfTransByState = {};
-    const externalTransitions = [];
-    rawTransitions.forEach(tr => {
-        const lbl = tr.label || (tr.event_id ? `${tr.event} (${tr.event_id})` : tr.event);
-        if (tr.from === tr.to) {
-            (selfTransByState[tr.from] || (selfTransByState[tr.from] = [])).push(`${lbl} -> ${tr.to}`);
-        } else {
-            externalTransitions.push({
-                from: tr.from,
-                to: tr.to,
-                event: tr.event,
-                event_id: tr.event_id || '',
-                label: lbl
-            });
-        }
-    });
-
-    // Measure state boxes (rounded green #d5e8d4 / #82b366)
-    const CHAR_W = 7.2;
-    const LINE_H = 18;
-    const stateBoxes = rawStates.map((st, idx) => {
-        const actionSummary = summarizeStateAction(st.entry || st.entry_action || '');
-        const selfLines = (selfTransByState[st.name] || []).map(s => `[Self] ${s}`);
-        const bodyLines = [...actionSummary, ...selfLines];
-        const maxChars = Math.max(st.name.length + 4, ...bodyLines.map(s => s.length));
-        const w = Math.max(225, Math.min(275, Math.ceil(maxChars * CHAR_W + 26)));
-        const hHeader = 32;
-        const hBody = Math.max(46, bodyLines.length * LINE_H + 16);
-        return {
-            id: st.name,
-            name: st.name,
-            is_initial: Boolean(st.is_initial || st.name === 'Idle' || idx === 0),
-            bodyLines,
-            selfCount: selfLines.length,
-            w,
-            h: hHeader + hBody,
-            hHeader,
-            hBody,
-            x: 0,
-            y: 0
-        };
-    });
-
-    // Collision-free coordinates: main flow left-to-right on upper rows, error & out-of-stock on lower rows
-    const knownStateCoords = {
-        'Idle':                  { x: 130,  y: 255 },
-        'CheckStock':            { x: 465,  y: 65  },
-        'PaymentInitiated':      { x: 810,  y: 160 },
-        'WaitingPayment':        { x: 1155, y: 160 },
-        'Dispensing':            { x: 1495, y: 265 },
-        'OutOfStock':            { x: 465,  y: 535 },
-        'Error':                 { x: 810,  y: 410 },
-        'WaitingPayment_Failed': { x: 1155, y: 410 }
-    };
-
-    stateBoxes.forEach((sb, idx) => {
-        if (knownStateCoords[sb.name]) {
-            sb.x = knownStateCoords[sb.name].x;
-            sb.y = knownStateCoords[sb.name].y;
-        } else {
-            const col = idx % 4;
-            const row = Math.floor(idx / 4);
-            sb.x = 140 + col * 340;
-            sb.y = 90 + row * 220;
-        }
-    });
-
-    const boxByName = {};
-    stateBoxes.forEach(sb => { boxByName[sb.name] = sb; });
-
-    // Initial black circle pseudostate pointing to Idle
-    const idleBox = stateBoxes.find(s => s.name === 'Idle') || stateBoxes[0];
-    const initCircle = {
-        id: '__ INITIAL __',
-        cx: Math.max(46, idleBox.x - 68),
-        cy: idleBox.y + idleBox.h / 2,
-        r: 10,
-        targetX: idleBox.x,
-        targetY: idleBox.y + idleBox.h / 2
-    };
-
-    // Group transitions by unordered state pair for parallel offset (antiparallel rule)
-    const pairListMap = {};
-    externalTransitions.forEach(tr => {
-        if (!boxByName[tr.from] || !boxByName[tr.to]) return;
-        const key = [tr.from, tr.to].sort().join('::');
-        (pairListMap[key] || (pairListMap[key] = [])).push(tr);
-    });
-
-    const pairIndexTracker = {};
-    const transitions = [];
-    const labelBoxes = [];
-
-    externalTransitions.forEach((tr, idx) => {
-        const boxA = boxByName[tr.from];
-        const boxB = boxByName[tr.to];
-        if (!boxA || !boxB) return;
-
-        const key = [tr.from, tr.to].sort().join('::');
-        const group = pairListMap[key] || [tr];
-        const kIdx = pairIndexTracker[key] || 0;
-        pairIndexTracker[key] = kIdx + 1;
-
-        // Antiparallel or duplicate pair offset: two parallel straight lines with 24px spacing
-        const parallelOffset = group.length > 1 ? (kIdx - (group.length - 1) / 2) * 24 : 0;
-        const choice = chooseFacingMidpoints(boxA, boxB, stateBoxes, parallelOffset);
-        const p1 = choice.p1;
-        const p2 = choice.p2;
-
-        // Position label at t along segment and ensure zero overlap with existing labels/boxes
-        const lblW = Math.ceil(tr.label.length * 6.8 + 16);
-        const lblH = 20;
-        const candidateTs = [0.5, 0.36, 0.64, 0.28, 0.72, 0.42, 0.58];
-        let bestLx = (p1.x + p2.x) / 2 - lblW / 2;
-        let bestLy = (p1.y + p2.y) / 2 - lblH / 2;
-
-        for (const tParam of candidateTs) {
-            const cx = p1.x + (p2.x - p1.x) * tParam;
-            const cy = p1.y + (p2.y - p1.y) * tParam;
-            const lx = cx - lblW / 2;
-            const ly = cy - lblH / 2;
-            const overlapsLabel = labelBoxes.some(lb =>
-                lx < lb.x + lb.w + 6 && lx + lblW + 6 > lb.x &&
-                ly < lb.y + lb.h + 6 && ly + lblH + 6 > lb.y
-            );
-            const overlapsBox = stateBoxes.some(sb =>
-                lx < sb.x + sb.w + 2 && lx + lblW + 2 > sb.x &&
-                ly < sb.y + sb.h + 2 && ly + lblH + 2 > sb.y
-            );
-            if (!overlapsLabel && !overlapsBox) {
-                bestLx = lx;
-                bestLy = ly;
-                break;
-            }
-        }
-        labelBoxes.push({ id: `${tr.from}->${tr.to}`, x: bestLx, y: bestLy, w: lblW, h: lblH });
-
-        transitions.push({
-            id: `T${idx + 1}`,
-            from: tr.from,
-            to: tr.to,
-            event: tr.event,
-            event_id: tr.event_id,
-            label: tr.label,
-            x1: p1.x,
-            y1: p1.y,
-            x2: p2.x,
-            y2: p2.y,
-            lx: bestLx,
-            ly: bestLy,
-            lblW,
-            lblH
-        });
-    });
-
-    const maxRight = Math.max(1100, ...stateBoxes.map(b => b.x + b.w)) + 90;
-    const maxBottom = Math.max(620, ...stateBoxes.map(b => b.y + b.h)) + 115;
-
-    return {
-        className: targetCls.name,
-        stateBoxes,
-        initCircle,
-        transitions,
-        labelBoxes,
-        totalStatesInJson: rawStates.length,
-        totalTransitionsInJson: rawTransitions.length,
-        width: maxRight,
-        height: maxBottom
-    };
+    const cls = resolveDiagramClass(model, selectedClassId);
+    const machines = diagramMachines(cls);
+    const machine = machines.find(([kind]) => kind === selectedMachineKind)?.[1] || machines[0]?.[1];
+    return layoutStateMachine(cls, machine);
 }
 
 function renderDrawioStateMachineSvg(model) {
     if (!stateDiagramCanvas) return null;
-    const stmData = buildDrawioStateMachineData(model);
+    let stmData;
+    try { stmData = buildDrawioStateMachineData(model); }
+    catch (error) { stateDiagramCanvas.textContent = error.message; return null; }
     if (!stmData) {
-        stateDiagramCanvas.innerHTML = '<div style="color:#666;padding:32px;text-align:center;font-size:14px;">Model saat ini tidak memiliki State Machine aktif.</div>';
+        const cls = resolveDiagramClass(model, selectedClassId);
+        stateDiagramCanvas.textContent = cls ? (diagramMachines(cls).length ? 'Belum ada state pada kelas ' : 'Tidak ada state machine pada kelas ') + cls.name : 'Belum ada kelas.';
         return null;
     }
 
@@ -1506,27 +1362,27 @@ function renderDrawioStateMachineSvg(model) {
     svgParts.push(`<g class="svg-camera-viewport">`);
 
     // 1. UML State Diagram Frame Header
-    const frameTitle = `stm ${stmData.className} - UML State Diagram (source: state_transition_table)`;
+    const frameTitle = `stm ${stmData.className}`;
     const frameW = Math.max(360, frameTitle.length * 7.4 + 32);
     svgParts.push(`
       <g class="uml-frame-header">
         <rect x="16" y="14" width="${stmData.width - 32}" height="${stmData.height - 28}" fill="none" stroke="#999999" stroke-width="1.2" />
         <polygon points="16,14 ${16 + frameW},14 ${16 + frameW},30 ${16 + frameW - 12},42 16,42" fill="#f5f5f5" stroke="#999999" stroke-width="1.2" />
-        <text x="28" y="32" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#222222"><tspan font-weight="bold">stm</tspan> ${escapeHtml(stmData.className)} - UML State Diagram</text>
+        <text x="28" y="32" font-family="Segoe UI, Arial, sans-serif" font-size="13" fill="#222222"><tspan font-weight="bold">stm</tspan> ${escapeHtml(stmData.className)}</text>
       </g>
     `);
 
-    // 2. Initial Black Circle & Straight Line to Idle
+    // Initial pseudostate
     const ic = stmData.initCircle;
     svgParts.push(
         `<circle cx="${ic.cx}" cy="${ic.cy}" r="${ic.r}" fill="#111111" stroke="#111111" stroke-width="1.5" />`,
-        `<line class="uml-connector-line" data-from="__init__" data-to="Idle" x1="${ic.cx + ic.r}" y1="${ic.cy}" x2="${ic.targetX}" y2="${ic.targetY}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
+        `<line class="uml-connector-line" data-from="__init__" data-to="${escapeHtml(ic.target)}" x1="${ic.cx + ic.r}" y1="${ic.cy}" x2="${ic.targetX}" y2="${ic.targetY}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
     );
 
-    // 3. Transition Lines (Single straight <line> segments ONLY)
+    // External transitions, including self transitions, each have a routing lane.
     stmData.transitions.forEach(tr => {
         svgParts.push(
-            `<line class="uml-connector-line" data-trans="${escapeHtml(tr.id)}" data-from="${escapeHtml(tr.from)}" data-to="${escapeHtml(tr.to)}" x1="${tr.x1}" y1="${tr.y1}" x2="${tr.x2}" y2="${tr.y2}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
+            `<path fill="none" d="M ${tr.x1} ${tr.y1} V ${tr.laneY} H ${tr.x2} V ${tr.y2}" class="uml-state-transition" data-trans="${escapeHtml(tr.id)}" data-from="${escapeHtml(tr.from)}" data-to="${escapeHtml(tr.to)}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
         );
     });
 
@@ -1538,6 +1394,8 @@ function renderDrawioStateMachineSvg(model) {
         svgParts.push(`<line x1="0" y1="${sb.hHeader}" x2="${sb.w}" y2="${sb.hHeader}" stroke="#82b366" stroke-width="1.5" />`);
         svgParts.push(`<text x="${sb.w / 2}" y="21" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="bold" fill="#111111" text-anchor="middle">${escapeHtml(sb.name)}</text>`);
 
+        svgParts.push(`<title>${escapeHtml(sb.action || sb.name)}</title>`);
+        if (sb.is_final) svgParts.push('<circle cx="15" cy="16" r="9" fill="white" stroke="black"/><circle cx="15" cy="16" r="6"/>');
         sb.bodyLines.forEach((line, i) => {
             const ty = sb.hHeader + 18 + i * 18;
             svgParts.push(`<text x="10" y="${ty}" font-family="Consolas, Segoe UI, sans-serif" font-size="11.5" fill="#2b3a29">${escapeHtml(line)}</text>`);
@@ -1555,22 +1413,6 @@ function renderDrawioStateMachineSvg(model) {
         );
     });
 
-    // 6. State Machine Legend
-    const legY = stmData.height - 78;
-    svgParts.push(`
-      <g class="drawio-legend" transform="translate(34, ${legY})">
-        <rect x="0" y="0" width="760" height="46" rx="5" fill="#ffffff" stroke="#bdbdbd" stroke-width="1.2" />
-        <circle cx="24" cy="23" r="7" fill="#111111" />
-        <text x="38" y="27" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#222222">Initial Point → Idle</text>
-
-        <rect x="165" y="15" width="24" height="16" rx="4" fill="#d5e8d4" stroke="#82b366" stroke-width="1.5" />
-        <text x="196" y="27" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#222222">State (Nama + Ringkasan Entry Action)</text>
-
-        <line x1="435" y1="23" x2="472" y2="23" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />
-        <text x="480" y="27" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#222222">Transisi Lurus 1-Segmen</text>
-      </g>
-    `);
-
     svgParts.push(`</g></svg>`);
     stateDiagramCanvas.innerHTML = svgParts.join('\n');
     return stmData;
@@ -1581,7 +1423,7 @@ function renderDrawioStateMachineSvg(model) {
 // ============================================================================
 function verifyDrawioDiagrams(model, clsLayout, stmLayout) {
     const cLayout = clsLayout || buildDrawioClassDiagramData(model);
-    const sLayout = stmLayout || buildDrawioStateMachineData(model);
+    const sLayout = stmLayout === undefined ? buildDrawioStateMachineData(model) : stmLayout;
 
     // Check 1: Parity of counts between JSON and rendered diagram
     const jsonClassCount = (model.classes || []).length;
@@ -1597,7 +1439,15 @@ function verifyDrawioDiagrams(model, clsLayout, stmLayout) {
         ? sLayout.transitions.length + sLayout.stateBoxes.reduce((acc, b) => acc + (b.selfCount || 0), 0)
         : 0;
 
-    const parityOk = (jsonClassCount === svgClassCount) &&
+    const nodes = stateDiagramCanvas?.querySelectorAll('.drawio-state-node') || [];
+    const edges = stateDiagramCanvas?.querySelectorAll('.uml-state-transition') || [];
+    const diagramMatches = sLayout ? nodes.length === sLayout.stateBoxes.length &&
+        [...nodes].every((node, i) => node.dataset.stateName === sLayout.stateBoxes[i].name) &&
+        edges.length === sLayout.transitions.length &&
+        [...edges].every((node, i) => node.dataset.from === sLayout.transitions[i].from &&
+            node.dataset.to === sLayout.transitions[i].to && node.dataset.trans === sLayout.transitions[i].id)
+        : !diagramMachines(resolveDiagramClass(model, selectedClassId)).some(([kind, sm]) => kind === selectedMachineKind && sm.states?.length);
+    const parityOk = diagramMatches && (jsonClassCount === svgClassCount) &&
                      (jsonRelCount === svgRelCount) &&
                      (jsonStateCount === svgStateCount) &&
                      (jsonTransCount === svgTransCount);
@@ -1644,7 +1494,8 @@ function verifyDrawioDiagrams(model, clsLayout, stmLayout) {
         sLayout.transitions.forEach(tr => {
             sLayout.stateBoxes.forEach(box => {
                 if (box.id === tr.from || box.id === tr.to) return;
-                if (segmentIntersectsBox(tr.x1, tr.y1, tr.x2, tr.y2, box, 2)) {
+                const path = [[tr.x1,tr.y1],[tr.x1,tr.laneY],[tr.x2,tr.laneY],[tr.x2,tr.y2]];
+                if (path.slice(1).some(([x,y],i) => segmentIntersectsBox(...path[i],x,y,box,2))) {
                     boxCollisions.push(`StateMachine ${tr.id} (${tr.from}->${tr.to}) intersects ${box.id}`);
                 }
             });
@@ -1778,11 +1629,17 @@ if (closePopoverBtn) {
 }
 
 if (svgDiagramContainer) {
+    svgDiagramContainer.addEventListener('keydown', e => {
+        if (e.key !== ' ' && e.key !== 'Enter') return;
+        const node = e.target.closest('g.drawio-class-node');
+        if (node) { e.preventDefault(); node.dispatchEvent(new MouseEvent('click', {bubbles:true})); }
+    });
     svgDiagramContainer.addEventListener('click', (e) => {
         const node = e.target.closest('g.drawio-class-node');
         if (!node) return;
         const cIdx = parseInt(node.getAttribute('data-cidx'), 10);
         if (!isNaN(cIdx)) {
+            selectDiagramClass(diagramClassId(window.canonicalXtUmlJson.classes[cIdx]));
             openClassEditorPopover(cIdx);
         }
     });
@@ -1842,6 +1699,8 @@ const PRESERVE_TRANSLASI_SOURCES = new Set(['translasi-input', 'compile-btn', 'f
 
 function syncCanonicalState(newModel, source = 'init', autoCompile = true) {
     if (!newModel || !Array.isArray(newModel.classes)) return;
+    invalidateInput('Memproses model...');
+    if (['preset','compile-btn','init-vending','file-load'].includes(source) || newModel.name !== window.canonicalXtUmlJson?.name) resetDiagramSelection();
 
     window.canonicalXtUmlJson = JSON.parse(JSON.stringify(newModel));
 
@@ -1875,6 +1734,7 @@ function syncCanonicalState(newModel, source = 'init', autoCompile = true) {
 }
 
 function renderVisualWorkspace(model, shouldFitCamera = false) {
+    updateDiagramSelector(model);
     const clsLayout = renderDrawioClassDiagramSvg(model);
     const stmLayout = renderDrawioStateMachineSvg(model);
     renderVisualActionDiagram(model);
@@ -1896,55 +1756,84 @@ function renderVisualActionDiagram(model) {
     if (!actionDiagramCanvas) return;
     const actionBlocks = [];
 
-    (model.classes || []).forEach(cls => {
-        (cls.operations || []).forEach(op => {
-            if (op.body && op.body.trim()) {
-                actionBlocks.push({
-                    title: `Operation ${cls.name}::${op.name}() → C: ${cls.name}_${op.name}(${cls.name}* self)`,
-                    raw: op.body.trim()
-                });
-            }
-        });
-        if (cls.state_machine && Array.isArray(cls.state_machine.states)) {
-            cls.state_machine.states.forEach((st, idx) => {
-                const entry = st.entry_action || st.entry;
-                if (entry && entry.trim()) {
-                    actionBlocks.push({
-                        title: `State @state_num(${idx + 1}) ${cls.name}::${st.name} (Entry Action OAL)`,
-                        raw: entry.trim()
-                    });
-                }
-            });
-        }
-    });
+    const cls = resolveDiagramClass(model, selectedClassId);
+    function addAction(owner, keys, title) {
+        const key = keys.find(k => owner[k] !== undefined) || keys[0];
+        actionBlocks.push({title,raw:owner[key] || '',owner,key});
+    }
+    for (const op of cls?.operations || []) addAction(op,['body'],cls.name+'::'+op.name+'()');
+    const sm = diagramMachines(cls).find(([kind]) => kind === selectedMachineKind)?.[1];
+    for (const state of sm?.states || []) {
+        addAction(state,['entry','entry_action'],'Entry / '+cls.name+'::'+state.name);
+        addAction(state,['exit','exit_action'],'Exit / '+cls.name+'::'+state.name);
+    }
+    for (const tr of sm?.transitions || []) {
+        addAction(tr,['effect','action'],'Transisi '+tr.from+' -> '+tr.to+' / '+tr.event);
+    }
 
     if (actionBlocks.length === 0) {
         actionDiagramCanvas.innerHTML = '<div class="diagram-card">Belum ada blok Action OAL pada metode atau state.</div>';
         return;
     }
 
-    actionDiagramCanvas.innerHTML = actionBlocks.map(blk => {
-        const lines = blk.raw.split('\n').map(l => l.trim()).filter(Boolean);
-        const nodesHtml = lines.map(line => {
-            const isBranch = /^(if|elif|else|end if|while|for)\b/i.test(line);
-            return `
-                <div class="cfg-arrow">│<br>▼</div>
-                <div class="cfg-node ${isBranch ? 'cfg-branch' : ''}">${escapeHtml(line)}</div>
-            `;
-        }).join('');
+    const previous = actionDiagramCanvas.querySelector('select')?.value;
+    const label = document.createElement('label');
+    label.textContent = 'Aksi ';
+    const select = document.createElement('select');
+    select.className = 'file-select';
+    select.replaceChildren(...actionBlocks.map(block => new Option(block.title,block.title)));
+    if (actionBlocks.some(block => block.title === previous)) select.value = previous;
+    label.append(select);
+    const card = document.createElement('div');
+    card.className = 'diagram-card';
+    const editor = document.createElement('textarea');
+    editor.setAttribute('aria-label','Kode OAL');
+    editor.className = 'action-source-editor';
+    editor.spellcheck = false;
+    const save = document.createElement('button');
+    save.className = 'mini-btn';
+    save.textContent = 'Terapkan OAL';
+    save.onclick = () => {
+        const block = actionBlocks[select.selectedIndex];
+        block.owner[block.key] = editor.value;
+        syncCanonicalState(model,'visual');
+    };
+    actionDiagramCanvas.replaceChildren(label,editor,save,card);
 
-        return `
-            <div class="diagram-card">
-                <div class="diagram-card-title">⚡ xtUML Action Diagram (OAL Control-Flow) — ${escapeHtml(blk.title)}</div>
-                <div class="cfg-flow-list">
-                    <div class="cfg-node cfg-start">([START])</div>
-                    ${nodesHtml}
-                    <div class="cfg-arrow">│<br>▼</div>
-                    <div class="cfg-node cfg-end">([END])</div>
-                </div>
-            </div>
-        `;
-    }).join('');
+    function draw() {
+        const source = actionBlocks[select.selectedIndex].raw;
+        editor.value = source;
+        let graph;
+        try { graph = buildActionGraph(Oal.parse(source), source); }
+        catch (err) { card.innerHTML = `<pre>${escapeHtml(source)}</pre><p>${escapeHtml(err.message)}</p>`; return; }
+        const ordered = graph.slice().sort((a,b) => {
+            const rank = n => n.type === 'start' ? -1 : n.type === 'end' ? Infinity : n.line;
+            return rank(a)-rank(b);
+        });
+        const displayIds = new Map(ordered.map((node,i) => [node.id,i+1]));
+        card.innerHTML = ordered.map(n => {
+            const text = n.label;
+            let html = '', last = 0;
+            for (const token of Oal.lex(text)) {
+                if (!Oal.keywords.has(token.kind)) continue;
+                const offset = token.column-1;
+                html += escapeHtml(text.slice(last,offset)) + '<strong>' + escapeHtml(token.raw) + '</strong>';
+                last = offset + token.raw.length;
+            }
+            html += escapeHtml(text.slice(last));
+            const links = n.edges.map(edge => `<a href="#oal-node-${edge.to}">${escapeHtml(edge.label || 'Lanjut')} &#8594; ${displayIds.get(edge.to)}</a>`).join(' &nbsp; ');
+            return `<div class="cfg-node" tabindex="-1" id="oal-node-${n.id}"><span>${displayIds.get(n.id)}. </span><code>${html}</code><div>${links}</div></div>`;
+        }).join('');
+        const detail = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Sumber OAL';
+        const pre = document.createElement('pre');
+        pre.textContent = source;
+        detail.append(summary,pre);
+        card.append(detail);
+    }
+    select.addEventListener('change',draw);
+    draw();
 }
 
 function populateRelationshipFormSelects(model) {
@@ -2083,7 +1972,7 @@ function renderParsingInspector(model) {
 
     parsingIdentificationLogs.innerHTML = inspection.logs.map(item => `
         <div class="id-log-card" data-class="${escapeHtml(item.className)}">
-            🔍 <strong>${item.html}</strong>
+            🔍 <strong>${escapeHtml(item.text)}</strong>
         </div>
     `).join('');
 
@@ -2119,6 +2008,7 @@ function renderParsingInspector(model) {
 }
 
 function executeXmlParsing() {
+    invalidateInput('Memproses XML...');
     const rawXml = (xmlEditor.value || '').trim();
     if (!rawXml) {
         setStatus('error', 'Masukkan atau tempelkan kode XML / XMI terlebih dahulu');
@@ -2161,13 +2051,19 @@ uploadXmlBtn.addEventListener('click', () => {
 xmlFileInput.addEventListener('change', async (e) => {
     const file = (e.target.files || [])[0];
     if (!file) return;
+    invalidateInput('Membaca XML...');
+    const generation = inputGeneration;
     const text = await file.text();
+    if (generation !== inputGeneration) return;
+    resetDiagramSelection();
     xmlEditor.value = text;
     updateLineNumbers(xmlEditor, xmlLineNumbers);
     executeXmlParsing();
 });
 
 xmlEditor.addEventListener('input', () => {
+    invalidateInput('Menunggu validasi XML...');
+    jsonDebounceTimer = setTimeout(executeXmlParsing,250);
     updateLineNumbers(xmlEditor, xmlLineNumbers);
 });
 
@@ -2179,38 +2075,29 @@ xmlEditor.addEventListener('scroll', () => {
 // 11. TAB 3: `3. Translasi UML` (Non-Destructive Compilation & Live Sync)
 // ============================================================================
 function compileCanonicalModelToC() {
-    const jsonText = (jsonEditor && jsonEditor.value.trim())
-        ? jsonEditor.value.trim()
-        : JSON.stringify(window.canonicalXtUmlJson, null, 2);
-
-    const result = compiler.compile(jsonText);
-    if (result.success) {
-        generatedFiles = result.files;
-        populateFileSelect();
-        displayCurrentFile();
-        return result;
-    } else {
-        outputEditor.value = `Error: ${result.error}`;
-        updateLineNumbers(outputEditor, outputLineNumbers);
-        return result;
-    }
+    const result = compiler.transpile(JSON.stringify(window.canonicalXtUmlJson));
+    buildUI.publish(result);
+    return result;
 }
 
 let jsonDebounceTimer = null;
+let inputGeneration = 0;
+function invalidateInput(message) {
+    clearTimeout(jsonDebounceTimer);
+    inputGeneration++;
+    buildUI.invalidate(message);
+}
+function translateEditor(source = 'translasi-input') {
+    const raw = jsonEditor.value.trim();
+    if (!raw) { resetLeftPanelInputs(); return; }
+    const result = compiler.transpile(raw);
+    if (result.model) syncCanonicalState(result.model, source, false);
+    buildUI.publish(result);
+}
 jsonEditor.addEventListener('input', () => {
     updateLineNumbers(jsonEditor, jsonLineNumbers);
-    clearTimeout(jsonDebounceTimer);
-    jsonDebounceTimer = setTimeout(() => {
-        const raw = jsonEditor.value.trim();
-        if (!raw) return;
-        const result = compiler.compile(raw);
-        if (result.success && result.model) {
-            syncCanonicalState(result.model, 'translasi-input', false);
-            generatedFiles = result.files;
-            populateFileSelect();
-            displayCurrentFile();
-        }
-    }, 250);
+    invalidateInput('Menunggu validasi...');
+    jsonDebounceTimer = setTimeout(translateEditor, 250);
 });
 
 jsonEditor.addEventListener('scroll', () => {
@@ -2229,7 +2116,7 @@ function populateFileSelect() {
     const names = Object.keys(generatedFiles);
     const prev = currentFile;
     outputFileSelect.innerHTML = names
-        .map(name => `<option value="${name}">${name}</option>`)
+        .map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
         .join('');
     currentFile = names.includes(prev) ? prev : (names[0] || '');
     outputFileSelect.value = currentFile;
@@ -2243,44 +2130,6 @@ function displayCurrentFile() {
 outputFileSelect.addEventListener('change', (e) => {
     currentFile = e.target.value;
     displayCurrentFile();
-});
-
-compileBtn.addEventListener('click', () => {
-    if (activeTab === 'parsing' && xmlEditor && xmlEditor.value.trim()) {
-        try {
-            const parsedXml = parseXmlOrXmiToModel(xmlEditor.value.trim());
-            syncCanonicalState(parsedXml.model, 'parsing-input', false);
-        } catch (err) {
-            setStatus('error', err.message);
-            return;
-        }
-    }
-
-    const rawInputText = jsonEditor.value;
-    const trimmedInput = rawInputText.trim();
-    if (!trimmedInput) {
-        setStatus('error', 'Please enter a model in Visual, Parsing, or Translasi');
-        return;
-    }
-
-    setStatus('compiling', 'Compiling xtUML model to ANSI C...');
-    setTimeout(() => {
-        const result = compiler.compile(trimmedInput);
-        if (result.success) {
-            if (result.model) {
-                syncCanonicalState(result.model, 'compile-btn', false);
-            }
-            generatedFiles = result.files;
-            populateFileSelect();
-            displayCurrentFile();
-            const fileCount = Object.keys(generatedFiles).length;
-            setStatus('success', `Successfully generated ${fileCount} ANSI C files (${Object.keys(generatedFiles).join(', ')})`);
-        } else {
-            outputEditor.value = `Error: ${result.error}`;
-            updateLineNumbers(outputEditor, outputLineNumbers);
-            setStatus('error', result.error);
-        }
-    }, 20);
 });
 
 // Preset Buttons
@@ -2313,14 +2162,7 @@ formatJsonBtn.addEventListener('click', () => {
         const obj = JSON.parse(jsonEditor.value);
         jsonEditor.value = JSON.stringify(obj, null, 2);
         updateLineNumbers(jsonEditor, jsonLineNumbers);
-        const result = compiler.compile(jsonEditor.value);
-        if (result.success && result.model) {
-            syncCanonicalState(result.model, 'translasi-input', false);
-            generatedFiles = result.files;
-            populateFileSelect();
-            displayCurrentFile();
-        }
-        setStatus('success', 'JSON formatted');
+        translateEditor();
     } catch (error) {
         setStatus('error', 'Invalid JSON: ' + error.message);
     }
@@ -2330,6 +2172,8 @@ formatJsonBtn.addEventListener('click', () => {
 // 12. TRASH / BIN RESET BUTTON ON LEFT PANEL (`resetLeftPanelInputs`)
 // ============================================================================
 function resetLeftPanelInputs() {
+    invalidateInput('Model kosong');
+    resetDiagramSelection();
     if (jsonEditor) {
         jsonEditor.value = '';
         updateLineNumbers(jsonEditor, jsonLineNumbers);
@@ -2363,6 +2207,7 @@ copyOutputBtn.addEventListener('click', () => {
 });
 
 clearOutputBtn.addEventListener('click', () => {
+    invalidateInput('Output dibersihkan');
     generatedFiles = {};
     currentFile = '';
     outputEditor.value = '';
@@ -2378,46 +2223,36 @@ openJsonBtn.addEventListener('click', () => {
 fileInput.addEventListener('change', async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    const texts = await Promise.all(files.map(f => f.text()));
-    const firstText = texts[0].trim();
-
-    if (firstText.startsWith('<')) {
-        xmlEditor.value = texts[0];
-        updateLineNumbers(xmlEditor, xmlLineNumbers);
-        switchModeTab('parsing');
-        executeXmlParsing();
-        return;
-    }
-
-    if (files.length === 1) {
-        jsonEditor.value = texts[0];
-    } else {
-        jsonEditor.value = texts.join('\n\n// ===== ' + files.map(f => f.name).join(', ') + ' =====\n');
-    }
-    updateLineNumbers(jsonEditor, jsonLineNumbers);
-    compileBtn.click();
-    setTimeout(() => {
-        fitViewportToContainer('class');
-        fitViewportToContainer('state');
-    }, 60);
-    setStatus('success', `Loaded ${files.map(f => f.name).join(', ')}`);
+    invalidateInput('Membaca model...');
+    const generation = inputGeneration;
+    try {
+        const texts = await Promise.all(files.map(f => f.text()));
+        if (generation !== inputGeneration) return;
+        if (files.length === 1 && texts[0].trimStart().startsWith('<')) {
+            resetDiagramSelection();
+            xmlEditor.value = texts[0];
+            updateLineNumbers(xmlEditor, xmlLineNumbers);
+            switchModeTab('parsing');
+            executeXmlParsing();
+        } else {
+            if (files.length > 1 && !files.every(f => /\.xtuml$/i.test(f.name))) throw Error('Impor beberapa berkas memerlukan satu kelompok .xtuml.');
+            jsonEditor.value = files.length === 1 ? texts[0] : JSON.stringify(parseXtumlFiles(files.map((f,i) => ({name:f.name,content:texts[i]}))),null,2);
+            updateLineNumbers(jsonEditor, jsonLineNumbers);
+            translateEditor('file-load');
+        }
+    } catch(e) { buildUI.invalidate(e.message); }
 });
 
-downloadBtn.addEventListener('click', () => {
-    if (Object.keys(generatedFiles).length === 0) {
-        setStatus('error', 'No code to download. Compile first.');
-        return;
-    }
-    Object.entries(generatedFiles).forEach(([filename, content]) => {
-        const blob = new Blob([content], { type: 'text/plain' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        URL.revokeObjectURL(url);
-    });
-    setStatus('success', `Downloaded ${Object.keys(generatedFiles).length} files`);
+downloadBtn.addEventListener('click', async () => {
+    if (!generatedFiles['main.c']) return;
+    try {
+        const response = await fetch('/api/download',{method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({files:generatedFiles})});
+        if (!response.ok) throw Error('Unduh proyek memerlukan layanan python web/server.py');
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url; link.download = 'uml-c.zip'; link.click();
+        setTimeout(() => URL.revokeObjectURL(url),1000);
+    } catch(e) { setStatus('error',e.message); }
 });
 
 // ============================================================================
@@ -2501,17 +2336,13 @@ function setStatus(type, message) {
             'error': '#f44336'
         }[type] || '#007acc';
     }
-    if (type === 'success' || type === 'error') {
-        setTimeout(() => {
-            setStatus('ready', 'Ready');
-        }, 3500);
-    }
+
 }
 
 document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        compileBtn.click();
+        document.getElementById('buildRunBtn').click();
     }
     if ((e.ctrlKey || e.metaKey) && e.key === 's') {
         e.preventDefault();
@@ -2519,12 +2350,8 @@ document.addEventListener('keydown', (e) => {
     }
 });
 
-// Initialize workspace on load with Full Vending Machine (R1..R10 + state_transition_table)
-if (jsonEditor) {
-    jsonEditor.value = JSON.stringify(vendingFullPresetRaw, null, 2);
-    updateLineNumbers(jsonEditor, jsonLineNumbers);
-}
-syncCanonicalState(initialNormalizedVending, 'init-vending', true);
+// Start with an executable example. The full vending model is available as a preset.
+syncCanonicalState(doorPresetModel, 'preset', true);
 setTimeout(() => {
     fitViewportToContainer('class');
     fitViewportToContainer('state');
