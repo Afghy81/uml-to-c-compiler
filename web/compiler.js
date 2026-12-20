@@ -6,6 +6,13 @@ function _sanitizeCIdent(raw, fallback='ref'){
   if(!s) return fallback;
   return /^[0-9]/.test(s) ? `_${s}` : s;
 }
+function _enumName(en){ return _sanitizeCIdent(en.name || en.enum_name || 'Enum','Enum'); }
+function _enumMembers(en){
+  return (en.values || en.enumerators || en.literals || []).map((value,index)=>({
+    name:typeof value==='string' ? value : value.name || value.enum_name || value.literal,
+    value:typeof value==='object' && Number.isSafeInteger(value.value) ? value.value : index
+  }));
+}
 function _formatMult(m){
   if(!m) return '1';
   const map = { '0_one':'0..1', '0..1':'0..1', '1_star':'1..*', '1..*':'1..*', '0_star':'0..*', '0..*':'0..*', '*':'0..*', '1':'1', 'one':'1', 'many':'0..*' };
@@ -39,6 +46,7 @@ function _parseOps(rawOps){
         return_type: _mapType(rawRet),
         raw_return_type: rawRet,
         parameters: normParams,
+        is_class: Boolean(s0.is_class || s0.scope==='class' || s0.instance_based===false),
         visibility: s0.visibility || 'public',
         body: s0.body || s0.action || ''
       });
@@ -74,38 +82,45 @@ function _extractTransitionsFromSTT(stt, rawStates, evById, evByName){
     stateById[sid] = s.state_name || s.name || `S${idx}`;
   });
   const resolveState = (st) => {
-    if(!st) return '';
+    if(st == null || st === '') return '';
     const s = String(st).trim();
     if(['cannot_happen','event_ignored','cant_happen','ignored','none','-','null'].includes(s.toLowerCase())) return '';
     return stateById[s] || s;
   };
   const resolveEvent = (evKey) => {
-    if(!evKey) return { name: '', id: '' };
+    if(evKey == null || evKey === '') return { name: '', id: '' };
     const k = String(evKey).trim();
-    if(evById[k]) return { name: evById[k].event_name || evById[k].name || k, id: evById[k].event_id || k };
-    if(evByName[k]) return { name: k, id: evByName[k].event_id || '' };
+    if(evById[k]) return { name: evById[k].event_name || evById[k].name || k, id: evById[k].event_id ?? k };
+    if(evByName[k]) return { name: k, id: evByName[k].event_id ?? '' };
     const m = k.match(/^([A-Za-z]+\d+)\s*:\s*(\w+)$/);
     if(m) return { name: m[2], id: m[1] };
     return { name: k, id: '' };
+  };
+  const actionFor = (source,eventName,eventId) => {
+    const state=(rawStates||[]).find((item,idx)=>
+      (item.state_name||item.name||`S${idx}`)===source &&
+      (item.state_event||[]).some(event=>event===eventName||event===eventId));
+    return state?.transition_action||state?.action||state?.effect||'';
   };
 
   if(Array.isArray(stt)){
     for(const row of stt){
       if(!row || typeof row !== 'object') continue;
-      const src = resolveState(row.current_state || row.from_state || row.from || row.state_name || row.state);
+      const src = resolveState(row.current_state ?? row.from_state ?? row.from ?? row.state_name ?? row.state);
       if(!src) continue;
       // Format A: flat transition entry { current_state, event_id/event, next_state }
       if(row.next_state !== undefined || row.to_state !== undefined || row.to !== undefined){
-        const dst = resolveState(row.next_state || row.to_state || row.to);
-        const evRaw = row.event_id || row.event_name || row.event;
-        if(src && dst && evRaw){
+        const dst = resolveState(row.next_state ?? row.to_state ?? row.to);
+        const evRaw = row.event_id ?? row.event_name ?? row.event;
+        if(src && dst && evRaw != null){
           const evInfo = resolveEvent(evRaw);
           const evName = row.event_name || evInfo.name || String(evRaw);
-          const evId = row.event_id || evInfo.id || '';
+          const evId = row.event_id ?? evInfo.id ?? '';
+          const transitionEffect=row.effect ?? row.action ?? actionFor(src,evName,evId);
           transitions.push({
             from: src,
             to: dst,
-            event: evName,
+            event: evName, guard:row.guard, effect:transitionEffect, internal:row.internal,
             event_id: evId,
             label: evId ? `${evName} (${evId})` : evName
           });
@@ -115,15 +130,20 @@ function _extractTransitionsFromSTT(stt, rawStates, evById, evByName){
       const nested = row.transitions || row.cells || row.events;
       if(nested && typeof nested === 'object' && !Array.isArray(nested)){
         for(const [evKey, targetVal] of Object.entries(nested)){
-          const dst = resolveState(typeof targetVal === 'object' && targetVal !== null ? (targetVal.next_state || targetVal.to) : targetVal);
+          const dst = resolveState(typeof targetVal === 'object' && targetVal !== null ? (targetVal.next_state ?? targetVal.to) : targetVal);
           if(src && dst){
             const evInfo = resolveEvent(evKey);
+            const eventName=typeof targetVal==='object'&&targetVal!==null&&targetVal.event_name||evInfo.name;
+            const eventId=typeof targetVal==='object'&&targetVal!==null&&targetVal.event_id||evInfo.id;
             transitions.push({
               from: src,
               to: dst,
-              event: evInfo.name,
-              event_id: evInfo.id,
-              label: evInfo.id ? `${evInfo.name} (${evInfo.id})` : evInfo.name
+              event: eventName,
+              guard:typeof targetVal==='object'&&targetVal!==null?targetVal.guard:undefined,
+              effect:typeof targetVal==='object'&&targetVal!==null?(targetVal.effect||targetVal.action):actionFor(src,eventName,eventId),
+              internal:typeof targetVal==='object'&&targetVal!==null?targetVal.internal:undefined,
+              event_id: eventId,
+              label: eventId ? `${eventName} (${eventId})` : eventName
             });
           }
         }
@@ -135,7 +155,7 @@ function _extractTransitionsFromSTT(stt, rawStates, evById, evByName){
       const src = resolveState(stateKey);
       if(!src || !rowObj || typeof rowObj !== 'object') continue;
       for(const [evKey, targetVal] of Object.entries(rowObj)){
-        const dst = resolveState(typeof targetVal === 'object' && targetVal !== null ? (targetVal.next_state || targetVal.to) : targetVal);
+        const dst = resolveState(typeof targetVal === 'object' && targetVal !== null ? (targetVal.next_state ?? targetVal.to) : targetVal);
         if(src && dst){
           const evInfo = resolveEvent(evKey);
           transitions.push({
@@ -162,7 +182,7 @@ function _normalizeXtuml(data){
   const enumerations=[];
   for(const e of data.model){
     if(!e) continue;
-    if((e.type==='class' || e.class_name) && e.class_id) idToName[String(e.class_id)]=e.class_name || e.name;
+    if((e.type==='class' || e.class_name) && e.class_id != null) idToName[String(e.class_id)]=e.class_name || e.name;
     if(e.type==='enumeration' || e.type==='enum' || e.data_type==='enumeration'){
       enumerations.push({
         name: e.enum_name || e.name || e.class_name || 'Enum',
@@ -182,21 +202,35 @@ function _normalizeXtuml(data){
     }
   }
 
-  const eventsByClass={};
-  const globalEvById={};
-  const globalEvByName={};
-  for(const ev of (data.events||[])){
-    const cid = String(ev.class_id||'2');
-    (eventsByClass[cid]||(eventsByClass[cid]=[])).push(ev);
-    if(ev.event_id) globalEvById[String(ev.event_id)] = ev;
-    if(ev.event_name) globalEvByName[String(ev.event_name)] = ev;
+  const owners = data.model.filter(c => c && (c.class_name || c.type === 'class'));
+  const ownerId = c => String(c.class_id ?? c.class_name ?? c.name);
+  const eventsByClass = Object.create(null);
+  const rowsByClass = Object.create(null);
+  for (const ev of data.events || []) {
+    const possible = owners.filter(c => ev.class_id != null ? ownerId(c) === String(ev.class_id) :
+      c.states?.some(s => s.state_event?.includes(ev.event_name)) || owners.filter(x => x.states?.length).length === 1 && c.states?.length);
+    if (possible.length !== 1) throw Error('Pemilik event ambigu atau hilang: '+ev.event_name);
+    (eventsByClass[ownerId(possible[0])] ??= []).push(ev);
+  }
+  const globalTable = data.state_transition_table || [];
+  const rows = Array.isArray(globalTable) ? globalTable :
+    Object.entries(globalTable).map(([current_state, transitions]) => ({current_state,transitions}));
+  for (const row of rows) {
+    const start = row.current_state ?? row.from_state ?? row.from ?? row.state_name ?? row.state;
+    const ev = row.event_id ?? row.event_name ?? row.event;
+    let possible = owners.filter(c => c.states?.some(s => [s.state_name,s.name,s.state_id].some(id => id != null && String(id) === String(start))));
+    if (row.class_id != null) possible = possible.filter(c => ownerId(c) === String(row.class_id));
+    if (ev != null && possible.length > 1) possible = possible.filter(c =>
+      (eventsByClass[ownerId(c)] || []).some(e => [e.event_id,e.event_name,e.name].includes(ev)));
+    if (possible.length !== 1) throw Error('Pemilik transisi ambigu atau hilang: '+start);
+    (rowsByClass[ownerId(possible[0])] ??= []).push(row);
   }
 
   const classes=[];
   for(const entry of data.model){
     if(!entry || entry.type==='enumeration' || entry.type==='enum') continue;
     if(entry.type && entry.type!=='class' && entry.type!=='association_class' && entry.type!=='imported_class') continue;
-    const cid=String(entry.class_id||'');
+    const cid=String(entry.class_id ?? entry.class_name ?? entry.name);
     const cname=entry.class_name||entry.name||`Class${cid}`;
     if(cid) idToName[cid]=cname;
     const attrs=[];
@@ -219,12 +253,12 @@ function _normalizeXtuml(data){
     const ops=_parseOps(entry.operations||[]);
     let sm=null;
     const rawStates=entry.states||[];
-    const classStt = entry.state_transition_table || (cname === 'VendingMachine' || cid === '2' ? data.state_transition_table : null);
+    const classStt = entry.state_transition_table ?? rowsByClass[cid];
     if(rawStates.length || eventsByClass[cid] || classStt){
       const evMap={}; let eid=1;
       for(const ev of (eventsByClass[cid]||[])){
         const ename=ev.event_name||ev.name;
-        const rawCode = ev.event_id || `EV${eid}`;
+        const rawCode = ev.event_id ?? `EV${eid}`;
         const rawId=String(rawCode).replace(/\D/g,'');
         const plist=[];
         for(const p of (ev.parameters||[])){
@@ -241,15 +275,16 @@ function _normalizeXtuml(data){
       }
       const states=rawStates.map((s,idx)=>({
         name:s.state_name||s.name||`S${idx}`,
-        id:parseInt(s.state_id!==undefined?s.state_id:idx,10)||idx,
-        is_initial:s.is_initial!==undefined ? Boolean(s.is_initial) : idx===0,
-        entry:s.action||s.entry_action||s.entry||''
+        ...s,
+        id:Number.isInteger(Number(s.state_id ?? idx)) ? Number(s.state_id ?? idx) : idx,
+        is_initial:s.is_initial!==undefined ? Boolean(s.is_initial) : !rawStates.some(x=>x.is_initial) && idx===0,
+        entry:s.entry_action||s.entry||''
       }));
 
       let transitions=[];
       if(classStt){
         // Gunakan state_transition_table sebagai satu-satunya sumber transisi!
-        transitions = _extractTransitionsFromSTT(classStt, rawStates, globalEvById, globalEvByName);
+        transitions = _extractTransitionsFromSTT(classStt, rawStates, Object.fromEntries((eventsByClass[cid] || []).map(e=>[e.event_id,e])), Object.fromEntries((eventsByClass[cid] || []).map(e=>[e.event_name,e])));
         for(const tr of transitions){
           if(!evMap[tr.event]){
             const rawId = String(tr.event_id||'').replace(/\D/g,'');
@@ -265,7 +300,12 @@ function _normalizeXtuml(data){
             if(src&&dst&&en){
               const evObj = evMap[en];
               const code = evObj && evObj.event_code ? evObj.event_code : '';
-              transitions.push({from:src,to:dst,event:en,event_id:code,label:code?`${en} (${code})`:en});
+              transitions.push({
+                from:src,to:dst,event:en,event_id:code,
+                effect:s.transition_action||s.action||s.effect||'',
+                guard:s.guard||'',
+                label:code?`${en} (${code})`:en
+              });
             }
           }
         }
@@ -280,7 +320,7 @@ function _normalizeXtuml(data){
       operations:ops,
       is_external:Boolean(entry.is_external)
     };
-    if(sm&&sm.states.length){ cls.is_active=true; cls.state_machine=sm; }
+    if(sm&&sm.states.length){ cls.is_active=entry.is_active ?? true; cls.state_machine=sm; }
     classes.push(cls);
   }
 
@@ -430,6 +470,12 @@ function parseXmlOrXmiToModel(xmlText) {
     throw new Error('Input XML/XMI kosong atau tidak diawali tag XML (<...>)');
   }
 
+  if (typeof DOMParser !== 'undefined' && new DOMParser().parseFromString(raw,'application/xml').getElementsByTagName('parsererror').length) {
+    throw Error('Sintaks XML/XMI tidak valid');
+  }
+  const decode = text => text.replace(/&(amp|lt|gt|quot|apos|#\d+);/g, (_, entity) =>
+    entity[0] === '#' ? String.fromCodePoint(Number(entity.slice(1))) :
+      ({amp:'&', lt:'<', gt:'>', quot:'"', apos:"'"})[entity]);
   const cleanNoDecl = raw.replace(/<\?xml[\s\S]*?\?>/gi, '').replace(/<!--[\s\S]*?-->/g, '').trim();
   if (!cleanNoDecl.includes('>')) {
     throw new Error('Sintaks XML/XMI tidak valid');
@@ -437,10 +483,11 @@ function parseXmlOrXmiToModel(xmlText) {
 
   const getAttr = (attrStr, name) => {
     const prefix = '(?:^|\\s)';
-    const re = new RegExp(`${prefix}${name}\\s*=\\s*["']([^"']*)["']`, 'i');
+    const re = new RegExp(`${prefix}${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
     const m = String(attrStr || '').match(re);
-    return m ? m[1].trim() : '';
+    return m ? decode(m[1] ?? m[2]) : '';
   };
+  const extra = attrs => JSON.parse(getAttr(attrs,'workspace:data') || '{}');
 
   let modelName = 'SensorSystemModel';
   const modelMatch = cleanNoDecl.match(/<(?:uml:)?Model\b([^>]*)>/i) || cleanNoDecl.match(/<model\b([^>]*)>/i);
@@ -467,12 +514,13 @@ function parseXmlOrXmiToModel(xmlText) {
         const role = getAttr(headerAttrs, 'targetRole') || getAttr(headerAttrs, 'role');
         if (src && tgt) {
           relationships.push({
+            ...extra(headerAttrs),
             name: rname,
-            type: 'association',
+            type: getAttr(headerAttrs,'relationshipType') || 'association',
             source: src,
             target: tgt,
-            source_multiplicity: '0..*',
-            target_multiplicity: '1',
+            source_multiplicity: getAttr(headerAttrs,'sourceMultiplicity') || '0..*',
+            target_multiplicity: getAttr(headerAttrs,'targetMultiplicity') || '1',
             target_role: role || tgt.toLowerCase()
           });
         }
@@ -482,7 +530,7 @@ function parseXmlOrXmiToModel(xmlText) {
 
     const cname = getAttr(headerAttrs, 'name');
     if (!cname) continue;
-    const cid = getAttr(headerAttrs, 'id') || cname;
+    const cid = getAttr(headerAttrs, 'xmi:id') || getAttr(headerAttrs, 'id') || cname;
     const kl = getAttr(headerAttrs, 'key_letters') || getAttr(headerAttrs, 'KL') || cname.slice(0, 3).toUpperCase();
     const isActive = getAttr(headerAttrs, 'isActive') === 'true' || getAttr(headerAttrs, 'is_active') === 'true';
     idToClass[cid] = cname;
@@ -510,11 +558,12 @@ function parseXmlOrXmiToModel(xmlText) {
       const vis = getAttr(aHeader, 'visibility') || 'private';
       const dval = getAttr(aHeader, 'defaultValue') || getAttr(aHeader, 'default') || undefined;
       attributes.push({
+        ...extra(aHeader),
         name: aname,
         type: _mapType(atype),
         raw_type: atype,
         visibility: vis,
-        ...(dval !== undefined && dval !== '' ? { default_value: dval } : {})
+        ...(dval !== undefined && dval !== '' ? { default_value: dval, default: dval } : {})
       });
     }
 
@@ -543,14 +592,15 @@ function parseXmlOrXmiToModel(xmlText) {
             retType = ptype;
           } else {
             const pname = getAttr(pHeader, 'name') || `arg${params.length + 1}`;
-            params.push({ name: pname, type: _mapType(ptype), raw_type: ptype });
+            params.push({ ...extra(pHeader), name: pname, type: _mapType(ptype), raw_type: ptype });
           }
         }
         const bodyMatch = oInner.match(/<(?:body|oal)>([\s\S]*?)<\/(?:body|oal)>/i);
-        if (bodyMatch) body = bodyMatch[1].trim();
+        if (bodyMatch) body = decode(bodyMatch[1]);
       }
 
       operations.push({
+        ...extra(oHeader),
         name: oname,
         return_type: _mapType(retType),
         raw_return_type: retType,
@@ -561,9 +611,9 @@ function parseXmlOrXmiToModel(xmlText) {
     }
 
     let stateMachine = undefined;
-    const smMatch = innerXml.match(/<(?:stateMachine|state_machine)\b[^>]*>([\s\S]*?)<\/(?:stateMachine|state_machine)>/i);
+    const smMatch = innerXml.match(/<(?:stateMachine|state_machine)\b([^>]*)>([\s\S]*?)<\/(?:stateMachine|state_machine)>/i);
     if (smMatch) {
-      const smInner = smMatch[1];
+      const smInner = smMatch[2];
       const states = [];
       const events = [];
       const transitions = [];
@@ -572,11 +622,19 @@ function parseXmlOrXmiToModel(xmlText) {
       while ((stm = stRe.exec(smInner)) !== null) {
         const sH = stm[1];
         states.push({
+          ...extra(sH),
           name: getAttr(sH, 'name') || `State${states.length}`,
-          id: parseInt(getAttr(sH, 'id') || String(states.length), 10),
-          is_initial: getAttr(sH, 'is_initial') === 'true' || states.length === 0,
-          entry_action: getAttr(sH, 'entry_action') || getAttr(sH, 'entry') || ''
+          id: /^\d+$/.test(getAttr(sH,'id')) ? Number(getAttr(sH,'id')) : getAttr(sH,'id') || states.length,
+          is_initial: getAttr(sH, 'is_initial') === 'true',
+          is_final: getAttr(sH, 'is_final') === 'true',
+          entry: getAttr(sH, 'entry_action') || getAttr(sH, 'entry'),
+          exit: getAttr(sH, 'exit_action') || getAttr(sH, 'exit')
         });
+      }
+      if (states.length && !states.some(state => state.is_initial)) states[0].is_initial = true;
+      for (const [, attrs] of smInner.matchAll(/<event\b([^>]*)\/?>/gi)) {
+        const id = getAttr(attrs,'id');
+        events.push({...extra(attrs), name:getAttr(attrs,'name'), id:/^\d+$/.test(id) ? Number(id) : id || events.length+1});
       }
       const trRe = /<transition\b([^>]*?)\/?>/gi;
       let trm;
@@ -587,20 +645,22 @@ function parseXmlOrXmiToModel(xmlText) {
           events.push({ name: evName, id: events.length + 1 });
         }
         transitions.push({
+          ...extra(tH),
+          guard: getAttr(tH,'guard'),
+          effect: getAttr(tH,'effect') || getAttr(tH,'action'),
           from: getAttr(tH, 'from'),
           to: getAttr(tH, 'to'),
           event: evName
         });
       }
-      if (states.length > 0) {
-        stateMachine = { events, states, transitions };
-      }
+      stateMachine = { ...extra(smMatch[1]), events, states, transitions };
     }
 
     const clsObj = {
+      ...extra(headerAttrs),
       name: cname,
       key_letters: kl,
-      is_active: Boolean(isActive || stateMachine),
+      is_active: getAttr(headerAttrs,'isActive') || getAttr(headerAttrs,'is_active') ? isActive : Boolean(stateMachine),
       attributes,
       operations
     };
@@ -637,10 +697,11 @@ function parseXmlOrXmiToModel(xmlText) {
   }
 
   const model = {
+    enumerations: [],
+    ...extra(modelMatch?.[1]),
     name: modelName,
     classes,
-    relationships,
-    enumerations: []
+    relationships
   };
   const inspection = buildSemanticInspection(model);
   return {
@@ -660,46 +721,63 @@ function modelToXmlXmi(model) {
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;').replace(/\r/g,'&#13;').replace(/\n/g,'&#10;').replace(/\t/g,'&#9;');
+  const extra = (entity, fields) => {
+    const data = Object.fromEntries(Object.entries(entity).filter(([key]) => !fields.includes(key)));
+    return Object.keys(data).length ? ' workspace:data="' + esc(JSON.stringify(data)) + '"' : '';
+  };
 
   const lines = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<xmi:XMI xmi:version="2.1" xmlns:xmi="http://schema.omg.org/spec/XMI/2.1" xmlns:uml="http://www.eclipse.org/uml2/5.0.0/UML">',
-    `  <uml:Model xmi:id="model_root" name="${esc(model.name || 'xtUMLModel')}">`
+    '<xmi:XMI xmi:version="2.1" xmlns:xmi="http://schema.omg.org/spec/XMI/2.1" xmlns:uml="http://www.eclipse.org/uml2/5.0.0/UML" xmlns:workspace="urn:uml-to-c:workspace:1">',
+    `  <uml:Model xmi:id="model_root" name="${esc(model.name || 'xtUMLModel')}"${extra(model,['name','classes','relationships'])}>`
   ];
 
   (model.classes || []).forEach((cls, cIdx) => {
     const kl = cls.key_letters || cls.KL || cls.name.slice(0, 3).toUpperCase();
     lines.push(
-      `    <packagedElement xmi:type="uml:Class" xmi:id="cls_${cIdx + 1}" name="${esc(cls.name)}" key_letters="${esc(kl)}" isActive="${Boolean(cls.is_active)}">`
+      `    <packagedElement xmi:type="uml:Class" xmi:id="cls_${cIdx + 1}" name="${esc(cls.name)}" key_letters="${esc(kl)}" isActive="${Boolean(cls.is_active ?? cls.state_machine?.states?.length)}"${extra(cls,['name','key_letters','is_active','state_machine','operations','attributes'])}>`
     );
-    (cls.attributes || []).filter(a => !a.is_referential).forEach((attr, aIdx) => {
+    (cls.attributes || []).forEach((attr, aIdx) => {
       const dval = attr.default_value !== undefined ? attr.default_value : attr.default;
       const dAttr = dval !== undefined && dval !== null && dval !== '' ? ` defaultValue="${esc(dval)}"` : '';
       lines.push(
-        `      <ownedAttribute xmi:type="uml:Property" xmi:id="attr_${cIdx + 1}_${aIdx + 1}" name="${esc(attr.name)}" type="${esc(attr.type || 'float')}" visibility="${esc(attr.visibility || 'private')}"${dAttr}/>`
+        `      <ownedAttribute xmi:type="uml:Property" xmi:id="attr_${cIdx + 1}_${aIdx + 1}" name="${esc(attr.name)}" type="${esc(attr.raw_type || attr.type || 'float')}" visibility="${esc(attr.visibility || 'private')}"${dAttr}${extra(attr,['name','type','raw_type','visibility','default','default_value'])}/>`
       );
     });
     (cls.operations || []).forEach((op, oIdx) => {
       const params = op.parameters || [];
       const body = op.body || '';
-      const ret = op.return_type || 'void';
+      const ret = op.raw_return_type || op.return_type || 'void';
+      const metadata = extra(op,['name','parameters','return_type','raw_return_type','body','visibility']);
       if (params.length === 0 && !body) {
         lines.push(
-          `      <ownedOperation xmi:type="uml:Operation" xmi:id="op_${cIdx + 1}_${oIdx + 1}" name="${esc(op.name)}" returnType="${esc(ret)}" visibility="${esc(op.visibility || 'public')}"/>`
+          `      <ownedOperation xmi:type="uml:Operation" xmi:id="op_${cIdx + 1}_${oIdx + 1}" name="${esc(op.name)}" returnType="${esc(ret)}" visibility="${esc(op.visibility || 'public')}"${metadata}/>`
         );
       } else {
         lines.push(
-          `      <ownedOperation xmi:type="uml:Operation" xmi:id="op_${cIdx + 1}_${oIdx + 1}" name="${esc(op.name)}" returnType="${esc(ret)}" visibility="${esc(op.visibility || 'public')}"${body ? ` body="${esc(body)}"` : ''}>`
+          `      <ownedOperation xmi:type="uml:Operation" xmi:id="op_${cIdx + 1}_${oIdx + 1}" name="${esc(op.name)}" returnType="${esc(ret)}" visibility="${esc(op.visibility || 'public')}"${metadata}${body ? ` body="${esc(body)}"` : ''}>`
         );
         params.forEach((p, pIdx) => {
           lines.push(
-            `        <ownedParameter xmi:id="param_${cIdx + 1}_${oIdx + 1}_${pIdx + 1}" name="${esc(p.name)}" type="${esc(p.type || 'float')}" direction="in"/>`
+            `        <ownedParameter xmi:id="param_${cIdx + 1}_${oIdx + 1}_${pIdx + 1}" name="${esc(p.name)}" type="${esc(p.raw_type || p.type || 'float')}" direction="in"${extra(p,['name','type','raw_type'])}/>`
           );
         });
         lines.push('      </ownedOperation>');
       }
     });
+    const sm = cls.state_machine;
+    if (sm) {
+      lines.push(`      <stateMachine${extra(sm,['states','events','transitions'])}>`);
+      for (const st of sm.states || []) {
+        lines.push(`        <state id="${esc(st.id)}" name="${esc(st.name)}" is_initial="${!!st.is_initial}" is_final="${!!st.is_final}" entry="${esc(st.entry ?? st.entry_action)}" exit="${esc(st.exit ?? st.exit_action)}"${extra(st,['id','name','is_initial','is_final','entry','entry_action','exit','exit_action'])}/>`);
+      }
+      for (const ev of sm.events || []) lines.push(`        <event id="${esc(ev.id)}" name="${esc(ev.name)}"${extra(ev,['id','name'])}/>`);
+      for (const tr of sm.transitions || []) {
+        lines.push(`        <transition from="${esc(tr.from)}" to="${esc(tr.to)}" event="${esc(tr.event)}" guard="${esc(tr.guard)}" effect="${esc(tr.effect ?? tr.action)}"${extra(tr,['from','to','event','guard','effect','action'])}/>`);
+      }
+      lines.push('      </stateMachine>');
+    }
     lines.push('    </packagedElement>');
   });
 
@@ -707,7 +785,7 @@ function modelToXmlXmi(model) {
     const rname = rel.name || `R${rIdx + 1}`;
     const role = rel.target_role || (rel.target ? rel.target.toLowerCase() : '');
     lines.push(
-      `    <packagedElement xmi:type="uml:Association" xmi:id="rel_${rIdx + 1}" name="${esc(rname)}" source="${esc(rel.source)}" target="${esc(rel.target)}" targetRole="${esc(role)}"/>`
+      `    <packagedElement xmi:type="uml:Association" xmi:id="rel_${rIdx + 1}" name="${esc(rname)}" source="${esc(rel.source)}" target="${esc(rel.target)}" targetRole="${esc(role)}" relationshipType="${esc(rel.type)}" sourceMultiplicity="${esc(rel.source_multiplicity)}" targetMultiplicity="${esc(rel.target_multiplicity)}"${extra(rel,['name','source','target','target_role','type','source_multiplicity','target_multiplicity'])}/>`
     );
   });
 
@@ -716,9 +794,13 @@ function modelToXmlXmi(model) {
   return lines.join('\n');
 }
 
+const oalCompiler = typeof module !== 'undefined' && module.exports ? require('./oal.js') : window.Oal;
 class UMLToC {
     constructor() { this.model=null; this.generatedFiles={}; this.visualizations={}; this.inspection={logs:[],astEntities:[]}; }
-    compile(rawText){
+    compile(rawText){ return this.transpile(rawText); }
+    transpile(rawText){
+        this.model=null;
+        this.generatedFiles={};
         try{
             let data;
             const t = String(rawText||'').trim();
@@ -747,7 +829,7 @@ class UMLToC {
                 inspection:this.inspection,
                 model:this.model
             };
-        }catch(error){ return{success:false,error:error.message}; }
+        }catch(error){ this.generatedFiles={}; return{success:false,error:error.message,model:this.model}; }
     }
     buildModel(data){
         return{
@@ -761,20 +843,74 @@ class UMLToC {
     }
     validate(){
         if(!this.model.classes||this.model.classes.length===0) throw new Error('Model must contain at least one class');
+        const enumTypes=new Set(), enumConstants=new Set();
+        for(const en of this.model.enumerations||[]){
+            const rawName=en.name||en.enum_name;
+            if(!rawName || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawName)) throw Error('Nama tipe enumerasi tidak valid: '+rawName);
+            const name=_enumName(en), key=name.toLowerCase();
+            if(enumTypes.has(key) || this.model.classes.some(cls=>String(cls.name||'').toLowerCase()===key) ||
+                ['int','integer','bool','boolean','string','float','real','double','void'].includes(key)){
+                throw Error('Nama tipe enumerasi duplikat atau dicadangkan: '+rawName);
+            }
+            enumTypes.add(key);
+            const members=_enumMembers(en), names=new Set(), values=new Set();
+            if(!members.length) throw Error(rawName+': enumerasi harus memiliki minimal satu nilai');
+            for(const member of members){
+                if(!member.name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(member.name)) throw Error(rawName+': nama nilai enumerasi tidak valid: '+member.name);
+                const memberName=_sanitizeCIdent(member.name,'VALUE');
+                const constant=(name+'_'+memberName).toUpperCase();
+                if(names.has(memberName.toLowerCase()) || values.has(member.value) || enumConstants.has(constant)){
+                    throw Error(rawName+': nama atau nilai enumerasi duplikat: '+member.name);
+                }
+                names.add(memberName.toLowerCase()); values.add(member.value); enumConstants.add(constant);
+            }
+        }
+        if((this.model.enumerations||[]).length && this.model.classes.some(cls=>cls.name.toLowerCase()==='uml_enums')){
+            throw Error('Nama kelas UML_Enums berbenturan dengan header enumerasi');
+        }
         const seenCls=new Set();
         this.model.classes.forEach((cls,i)=>{
             if(!cls.name) throw new Error(`Class at index ${i} missing name`);
             if(seenCls.has(cls.name)) throw new Error(`Duplicate class name: ${cls.name}`);
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cls.name) || cls.name.toLowerCase() === 'main') throw Error('Nama kelas C tidak valid: '+cls.name);
+            if ([...seenCls].some(name=>name.toLowerCase()===cls.name.toLowerCase())) throw Error('Nama file kelas bertabrakan: '+cls.name);
             seenCls.add(cls.name);
+            const machine=cls.state_machine;
+            if (machine) {
+                machine.states ??= []; machine.transitions ??= []; machine.events ??= [];
+                cls.is_active ??= !!machine.states.length;
+                if (!cls.is_active && machine.states.length) throw Error(cls.name+': kelas pasif memiliki state');
+                if (machine.states.filter(s=>s.is_initial).length>1) throw Error(cls.name+': initial state ganda');
+                for (const items of [machine.states,machine.events]) {
+                    const names=new Set(), ids=new Set();
+                    for (const [index,item] of items.entries()) {
+                        item.id ??= index;
+                        const key=_sanitizeCIdent(item.name).toUpperCase();
+                        if (!Number.isSafeInteger(Number(item.id)) || ids.has(Number(item.id)) || names.has(key)) throw Error(cls.name+': ID atau nama enum tidak unik: '+item.name);
+                        ids.add(Number(item.id)); names.add(key);
+                    }
+                }
+            }
         });
     }
     generateCode(){
         this.generatedFiles={};
-        this.model.classes.forEach(cls=>{
-            this.generatedFiles[`${cls.name}.h`]=this.generateHeader(cls);
-            this.generatedFiles[`${cls.name}.c`]=this.generateSource(cls);
-        });
-        this.generatedFiles['main.c']=this.generateMain();
+        const canonical=this.model;
+        if(canonical.enumerations?.length) this.generatedFiles['UML_Enums.h']=this.generateEnumsHeader();
+        const assigners=canonical.classes.filter(c=>c.class_state_machine).map(c=>({
+            name:c.name+'_Assigner',assigner_owner:c.name,is_assigner:true,is_active:true,
+            attributes:c.class_attributes || [],state_machine:c.class_state_machine
+        }));
+        this.model={...canonical,classes:[...canonical.classes,...assigners]};
+        try {
+            this.validate();
+            this.model.classes.forEach(cls=>{
+                this.generatedFiles[`${cls.name}.h`]=this.generateHeader(cls);
+                this.generatedFiles[`${cls.name}.c`]=this.generateSource(cls);
+            });
+            if(this.model.relationships.length) Object.assign(this.generatedFiles,(typeof require==='function' ? require('./relations') : associationSources)());
+            this.generatedFiles['main.c']=this.generateMain();
+        } finally { this.model=canonical; }
     }
     generateVisualizations(){
         const clsLines=['classDiagram'];
@@ -838,6 +974,7 @@ class UMLToC {
         let code=[];
         code.push(`#ifndef ${guard}`); code.push(`#define ${guard}`); code.push('');
         code.push('#include "runtime_c/uml_types.h"');
+        if(this.model.enumerations?.length) code.push('#include "UML_Enums.h"');
         if(cls.is_active&&cls.state_machine) code.push('#include "runtime_c/uml_event_queue.h"');
         code.push(''); code.push(`/* ${cls.name} Class Interface */`); code.push('');
         code.push(`typedef struct ${cls.name}_s ${cls.name}_t;`);
@@ -858,6 +995,7 @@ class UMLToC {
             sm.states.forEach(s=>code.push(`    ${cls.name.toUpperCase()}_STATE_${_sanitizeCIdent(s.name).toUpperCase()} = ${s.id},`));
             code.push(`} ${cls.name}_State;`); code.push('');
             code.push('typedef enum {');
+            if(!sm.events.length) code.push('    '+cls.name.toUpperCase()+'_EVENT_NONE = 0,');
             sm.events.forEach(e=>code.push(`    ${cls.name.toUpperCase()}_EVENT_${_sanitizeCIdent(e.name).toUpperCase()} = ${e.id},`));
             code.push(`} ${cls.name}_Event;`); code.push('');
         }
@@ -869,6 +1007,7 @@ class UMLToC {
         code.push('};'); code.push('');
         code.push(`void ${cls.name}_init(${cls.name}_t* self);`);
         code.push(`${cls.name}_t* ${cls.name}_create(void);`);
+        code.push(`${cls.name}_t* ${cls.name}_instance_at(size_t index);`);
         code.push(`void ${cls.name}_destroy(${cls.name}_t* self);`); code.push('');
         outRels.forEach(r=>{
             code.push(`void ${cls.name}_relate_${r.rel_name}(${cls.name}_t* self, ${r.target_class}_t* target);`);
@@ -880,6 +1019,22 @@ class UMLToC {
             const ret=op.return_type?this.mapType(op.return_type):'void';
             code.push(`${ret} ${cls.name}_${_sanitizeCIdent(op.name)}(${cls.name}_t* self${params?', '+params:''});`);
         });
+        if(this.model.classes.some(c=>c.is_active && c.state_machine)){
+            code.push('void uml_enter_action(void);','void uml_leave_action(void);');
+        }
+        if(cls.is_active&&cls.state_machine){
+            const n=cls.name;
+            code.push('typedef union { unsigned char empty;');
+            for(const ev of cls.state_machine.events) if(ev.parameters?.length){
+                code.push('    struct {');
+                ev.parameters.forEach(p=>code.push('        '+this.mapType(p.type)+' '+p.name+';'));
+                code.push('    } '+ev.name+';');
+            }
+            code.push('} '+n+'_Payload;',
+                'typedef struct { '+n+'_t* target; bool creation; '+n+'_Event evt; '+n+'_Payload payload; } '+n+'_Message;',
+                'void '+n+'_handle('+n+'_Message message);','void '+n+'_send('+n+'_Message message);');
+            if(cls.is_assigner)code.push(n+'_t* '+n+'_assigner(void);');
+        }
         if(cls.is_active&&cls.state_machine){ code.push(''); code.push(`void ${cls.name}_dispatch_event(${cls.name}_t* self, ${cls.name}_Event evt);`); }
         code.push(''); code.push(`#endif /* ${guard} */`);
         return code.join('\n');
@@ -888,46 +1043,74 @@ class UMLToC {
         const outRels=this._getOutgoingRels(cls);
         let code=[];
         code.push(`#include "${cls.name}.h"`);
-        outRels.forEach(r=>{ if(r.target_class!==cls.name) code.push(`#include "${r.target_class}.h"`); });
+        this.model.classes.filter(c=>c!==cls).forEach(c=>code.push('#include "'+c.name+'.h"'));
+        if(this.model.relationships.length) code.push('#include "uml_links.h"');
+        const action=(body,name,op={},event=null)=>{
+            try { return oalCompiler.compile(body || '', {cls,model:this.model,op:{name,...op},event,mapType:t=>this.mapType(t),rels:c=>this._getOutgoingRels(c)}); }
+            catch(e){ throw new Error(cls.name+'::'+name+' '+e.message); }
+        };
         code.push('#include "runtime_c/uml_port.h"'); code.push('#include <string.h>'); code.push('');
+        const machines=this.model.classes.filter(c=>c.is_active && c.state_machine);
+        if(machines.length && cls===this.model.classes[0]){
+            code.push('typedef struct { unsigned kind; union {');
+            machines.forEach((c,i)=>code.push(c.name+'_Message m'+i+';'));
+            code.push('} data; } QueuedEvent;',
+                'static QueuedEvent queue[UML_EVENT_QUEUE_CAPACITY];','static unsigned head, count, depth;',
+                'void uml_enter_action(void) { ++depth; }',
+                'void uml_leave_action(void) {',
+                '    if (--depth) return;', '    ++depth;', '    while (count) {',
+                '        QueuedEvent e = queue[head]; head = (head+1)%UML_EVENT_QUEUE_CAPACITY; --count;',
+                '        switch(e.kind) {');
+            machines.forEach((c,i)=>code.push('        case '+i+': '+c.name+'_handle(e.data.m'+i+'); break;'));
+            code.push('        }','    }','    --depth;', '}');
+            machines.forEach((c,i)=>code.push('void '+c.name+'_send('+c.name+'_Message m) {',
+                '    if ((!m.target && !m.creation) || count == UML_EVENT_QUEUE_CAPACITY) { fputs("Event queue or target unavailable",stderr); abort(); }',
+                '    unsigned tail=(head+count)%UML_EVENT_QUEUE_CAPACITY;',
+                '    queue[tail].kind='+i+'; queue[tail].data.m'+i+'=m; ++count;',
+                '    uml_enter_action(); uml_leave_action();','}'));
+        }
         code.push(`/* ${cls.name} Implementation */`); code.push('');
-        code.push(`static ${cls.name}_t s_instance;`); code.push('static bool s_instance_allocated = false;'); code.push('');
+        code.push('static '+cls.name+'_t pool[UML_MAX_INSTANCES];');
+        code.push('static bool used[UML_MAX_INSTANCES];');
+        code.push(cls.name+'_t* '+cls.name+'_instance_at(size_t index) { return index < UML_MAX_INSTANCES && used[index] ? &pool[index] : NULL; }');
         code.push(`void ${cls.name}_init(${cls.name}_t* self) {`);
         code.push('    if (self == NULL) return;');
+        if(machines.length) code.push('    uml_enter_action();');
         code.push('    memset(self, 0, sizeof(*self));');
         (cls.attributes||[]).forEach(attr=>{
             const dval=attr.default!==undefined?attr.default:attr.default_value;
             if(dval===undefined||dval===null||dval==='') return;
             const aname=_sanitizeCIdent(attr.name);
-            if(this.mapType(attr.type)==='uml_string_t') code.push(`    uml_string_set(&self->${aname}, "${String(dval).replace(/"/g,'\\"')}");`);
-            else code.push(`    self->${aname} = ${dval};`);
+            const type=this.mapType(attr.type);
+            const enumValue=this.enumConstant(type,dval);
+            if(type==='uml_string_t'){
+                const str=JSON.stringify(String(dval));
+                code.push('    if (sizeof('+str+') > UML_MAX_STRING_LEN) abort();');
+                code.push('    uml_string_set(&self->'+aname+', '+str+');');
+            } else if(enumValue){
+                code.push('    self->'+aname+' = '+enumValue+';');
+            } else {
+                const value=String(dval).trim();
+                const numeric=/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?f?$/i;
+                if(!numeric.test(value) && !['true','false','NULL'].includes(value))throw Error(cls.name+'.'+attr.name+': nilai awal tidak valid');
+                code.push('    self->'+aname+' = '+value+';');
+            }
         });
         outRels.forEach(r=>{ if(!r.already) code.push(`    self->${r.field} = NULL;`); });
         if(cls.is_active&&cls.state_machine){
             const initial=cls.state_machine.states.find(s=>s.is_initial)||cls.state_machine.states[0];
             if(initial) code.push(`    self->current_state = ${cls.name.toUpperCase()}_STATE_${_sanitizeCIdent(initial.name).toUpperCase()};`);
+            if(initial) code.push(...action(initial.entry || initial.entry_action,initial.name+' entry'));
         }
+        if(machines.length) code.push('    uml_leave_action();');
         code.push('}'); code.push('');
         code.push(`${cls.name}_t* ${cls.name}_create(void) {`);
-        code.push('    if (s_instance_allocated) {'); code.push('        return NULL;'); code.push('    }'); code.push('');
-        code.push(`    ${cls.name}_t* self = &s_instance;`);
-        code.push('    memset(self, 0, sizeof(*self));');
-        code.push('    s_instance_allocated = true;');
-        (cls.attributes||[]).forEach(attr=>{
-            const dval=attr.default!==undefined?attr.default:attr.default_value;
-            if(dval===undefined||dval===null||dval==='') return;
-            const aname=_sanitizeCIdent(attr.name);
-            if(this.mapType(attr.type)==='uml_string_t') code.push(`    uml_string_set(&self->${aname}, "${String(dval).replace(/"/g,'\\"')}");`);
-            else code.push(`    self->${aname} = ${dval};`);
-        });
-        outRels.forEach(r=>{ if(!r.already) code.push(`    self->${r.field} = NULL;`); });
-        if(cls.is_active&&cls.state_machine){
-            const initial=cls.state_machine.states.find(s=>s.is_initial)||cls.state_machine.states[0];
-            if(initial) code.push(`    self->current_state = ${cls.name.toUpperCase()}_STATE_${_sanitizeCIdent(initial.name).toUpperCase()};`);
-        }
-        code.push('    return self;'); code.push('}'); code.push('');
-        code.push(`void ${cls.name}_destroy(${cls.name}_t* self) {`);
-        code.push('    if (self == &s_instance) {'); code.push('        s_instance_allocated = false;'); code.push('    }'); code.push('}'); code.push('');
+        code.push('    for (size_t i=0; i<UML_MAX_INSTANCES; ++i) if (!used[i]) {',
+            '        used[i] = true;', '        '+cls.name+'_init(&pool[i]);','        return &pool[i];','    }',
+            '    return NULL;','}');
+        code.push('void '+cls.name+'_destroy('+cls.name+'_t* self) {');
+        if(this.model.relationships.length) code.push('    if (self) uml_forget(self);');
+        code.push('    for (size_t i=0; i<UML_MAX_INSTANCES; ++i) if (&pool[i] == self) used[i] = false;', '}');
         outRels.forEach(r=>{
             code.push(`void ${cls.name}_relate_${r.rel_name}(${cls.name}_t* self, ${r.target_class}_t* target) {`);
             code.push(`    if (self != NULL) self->${r.field} = target;`);
@@ -939,54 +1122,58 @@ class UMLToC {
         (cls.operations||[]).forEach(op=>{
             const params=this.formatParams(op.parameters);
             const ret=op.return_type?this.mapType(op.return_type):'void';
-            code.push(`${ret} ${cls.name}_${_sanitizeCIdent(op.name)}(${cls.name}_t* self${params?', '+params:''}) {`);
-            code.push('    (void)self;');
-            let hasRet=false;
-            if(op.body){
-                const lines=op.body.split('\n');
-                lines.forEach(line=>{
-                    line=line.trim().replace(/;$/,'');
-                    if(line){
-                        if(/^return\b/.test(line)) hasRet=true;
-                        line=line.replace(/\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)/g,'$1->$2');
-                        code.push(`    ${line};`);
-                    }
-                });
-            } else code.push('    /* Method body */');
-            if(ret&&ret!=='void'&&!hasRet) code.push(`    return (${ret})0;`);
+            const fn=cls.name+'_'+_sanitizeCIdent(op.name);
+            const sig=cls.name+'_t* self'+(params?', '+params:'');
+            code.push((machines.length?'static ':'')+ret+' '+fn+(machines.length?'_action':'')+'('+sig+') {');
+            code.push('    (void)self;',...(op.parameters||[]).map(p=>'    (void)'+p.name+';'),...action(op.body,op.name,op));
+            if(machines.length){
+                const args=['self',...(op.parameters||[]).map(p=>p.name)].join(', ');
+                code.push('}',ret+' '+fn+'('+sig+') {','    uml_enter_action();',
+                    '    '+(ret==='void'?'':ret+' result = ')+fn+'_action('+args+');','    uml_leave_action();');
+                if(ret!=='void')code.push('    return result;');
+            }
             code.push('}'); code.push('');
         });
         if(cls.is_active&&cls.state_machine){
-            code.push(`void ${cls.name}_dispatch_event(${cls.name}_t* self, ${cls.name}_Event evt) {`);
-            code.push(`    ${cls.name}_State old_state = self->current_state;`);
-            code.push(`    ${cls.name}_State new_state = old_state;`); code.push('');
-            code.push('    switch (old_state) {');
+            const n=cls.name;
+            code.push('void '+n+'_dispatch_event('+n+'_t* self, '+n+'_Event evt) {',
+                '    '+n+'_send(('+n+'_Message){.target=self, .evt=evt});','}',
+                'void '+n+'_handle('+n+'_Message message) {',
+                '    '+n+'_t* self = message.creation ? '+n+'_create() : message.target; if (!self) abort();','    '+n+'_Event evt = message.evt;',
+                '    '+n+'_Payload payload = message.payload; (void)payload;');
             const sm=cls.state_machine;
-            sm.states.forEach(state=>{
-                code.push(`        case ${cls.name.toUpperCase()}_STATE_${_sanitizeCIdent(state.name).toUpperCase()}: {`);
-                const transitions=sm.transitions.filter(t=>t.from===state.name);
-                if(transitions.length>0){
-                    code.push('            switch (evt) {');
-                    const seenEv=new Set();
-                    transitions.forEach(trans=>{
-                        const evConst = `${cls.name.toUpperCase()}_EVENT_${_sanitizeCIdent(trans.event).toUpperCase()}`;
-                        if(seenEv.has(evConst)) return;
-                        seenEv.add(evConst);
-                        code.push(`                case ${evConst}: {`);
-                        code.push(`                    new_state = ${cls.name.toUpperCase()}_STATE_${_sanitizeCIdent(trans.to).toUpperCase()};`);
-                        code.push('                    break;'); code.push('                }');
-                    });
-                    code.push('                default: break;'); code.push('            }');
+            const constant=(type,name)=>cls.name.toUpperCase()+'_'+type+'_'+_sanitizeCIdent(name).toUpperCase();
+            code.push('    if (!self) return;', '    switch(self->current_state) {');
+            for(const st of sm.states){
+                code.push('    case '+constant('STATE',st.name)+':');
+                const edges=sm.transitions.filter(e=>e.from===st.name);
+                for(const e of edges){
+                    const dst=sm.states.find(s=>s.name===e.to);
+                    if(!dst || !sm.events.some(ev=>ev.name===e.event)) throw new Error(cls.name+': Invalid transition '+JSON.stringify(e));
+                    const evt=sm.events.find(ev=>ev.name===e.event);
+                    let cond='evt == '+constant('EVENT',e.event);
+                    if(e.guard){
+                        const guard=action('return '+e.guard+';',st.name+' guard',{return_type:'bool'},evt);
+                        cond+=' && ('+guard[0].slice(7,-1)+')';
+                    } else if(edges.filter(x=>x.event===e.event&&!x.guard).length>1) throw new Error(cls.name+'::'+st.name+' ambiguous event '+e.event);
+                    code.push('        if ('+cond+') {');
+                    const internal=e.internal || e.kind==='internal';
+                    if(!internal)code.push('{',...action(st.exit || st.exit_action,st.name+' exit',{},evt),'}');
+                    code.push('{',...action(e.effect || e.action,st.name+' transition',{},evt),'}');
+                    if(!internal)code.push('self->current_state = '+constant('STATE',dst.name)+';', '{',...action(dst.entry || dst.entry_action,dst.name+' entry',{},evt),'}');
+                    code.push('            return;', '        }');
                 }
-                code.push('            break;'); code.push('        }');
-            });
-            code.push('    }'); code.push(''); code.push('    self->current_state = new_state;'); code.push('}'); code.push('');
+                code.push('        break;');
+            }
+            code.push('    }','}');
         }
+        if(cls.is_assigner) code.push(cls.name+'_t* '+cls.name+'_assigner(void) {',
+            '    static '+cls.name+'_t machine; static bool ready; if (!ready) {ready=true; '+cls.name+'_init(&machine);} return &machine;', '}');
         return code.join('\n');
     }
     generateMain(){
         let code=[];
-        code.push(`/* Generated main for ${this.model.name} */`);
+        code.push('/* Generated model entry point */');
         this.model.classes.forEach(cls=>code.push(`#include "${cls.name}.h"`));
         code.push(''); code.push('int main(void) {');
         (this.model.classes||[]).forEach(cls=>{
@@ -997,10 +1184,30 @@ class UMLToC {
         code.push('    return 0;'); code.push('}');
         return code.join('\n');
     }
+    enumConstant(type,value){
+        const en=(this.model.enumerations||[]).find(item=>this.mapType(item.name||item.enum_name)===type);
+        if(!en) return null;
+        const name=String(value).trim().replace(/^["']|["']$/g,'');
+        const member=_enumMembers(en).find(item=>item.name===name);
+        if(!member) throw Error('Nilai enumerasi tidak dikenal: '+type+'.'+name);
+        return (this.mapType(en.name||en.enum_name)+'_'+_sanitizeCIdent(member.name,'VALUE')).toUpperCase();
+    }
+    generateEnumsHeader(){
+        const code=['#ifndef UML_ENUMS_H','#define UML_ENUMS_H','','#include "runtime_c/uml_types.h"',''];
+        for(const en of this.model.enumerations){
+            code.push('typedef enum {');
+            for(const member of _enumMembers(en)){
+                code.push(`    ${this.mapType(en.name||en.enum_name).toUpperCase()}_${_sanitizeCIdent(member.name,'VALUE').toUpperCase()} = ${member.value},`);
+            }
+            code.push(`} ${this.mapType(en.name||en.enum_name)};`,'');
+        }
+        code.push('#endif /* UML_ENUMS_H */');
+        return code.join('\n');
+    }
     mapType(umlType){
         if(!umlType) return 'int32_t';
         const s = String(umlType).trim();
-        if(s.endsWith('_t*')||s.endsWith('*')) return s;
+        if(/^[A-Za-z_]\w*\s*\*$/.test(s)) return s;
         const m={int:'int32_t',integer:'int32_t',bool:'bool',boolean:'bool',string:'uml_string_t',float:'float',real:'float',double:'double',void:'void'};
         return m[s.toLowerCase()]||_sanitizeCIdent(s,'int32_t');
     }
@@ -1010,7 +1217,7 @@ class UMLToC {
     }
 }
 if(typeof module!=='undefined' && module.exports) {
-    module.exports={UMLToC, parseXmlOrXmiToModel, modelToXmlXmi, buildSemanticInspection, _normalizeXtuml, _formatMult};
+    module.exports={_sanitizeCIdent,UMLToC, parseXmlOrXmiToModel, modelToXmlXmi, buildSemanticInspection, _normalizeXtuml, _formatMult};
 }
 if(typeof window!=='undefined') {
     window.UMLToC=UMLToC;

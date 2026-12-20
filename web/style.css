@@ -799,3 +799,16 @@ body {
 #statusInfo {
     color: rgba(255, 255, 255, 0.85);
 }
+
+.drawio-class-node[aria-pressed="true"] .box-main-border, .drawio-class-node:focus .box-main-border { stroke: #1466ae; stroke-width: 4px; }
+
+.runtime-console {background:#252526; border-top:1px solid #484848; padding:6px 16px; max-height:45vh; overflow:auto;}
+.runtime-console summary {cursor:pointer; font-weight:600;}
+.scenario-controls {display:flex; align-items:center; gap:16px; flex-wrap:wrap; margin:7px 0;}
+.scenario-controls select,.scenario-controls input {background:#313133; color:#eee; border:1px solid #656565; padding:4px;}
+.runtime-logs {display:grid; grid-template-columns:1fr 2fr 2fr; gap:12px;}
+.runtime-logs section {min-width:0; font-size:12px;}
+.runtime-logs pre {white-space:pre-wrap; overflow-wrap:anywhere; max-height:16vh; overflow:auto;}
+.btn:disabled {opacity:.5; cursor:default;}
+.header,.actions {flex-wrap:wrap;}
+.action-source-editor {display:block;width:100%;min-height:7em;resize:vertical;background:#1e1e1e;color:#eee;border:1px solid #666;padding:.7em;font-family:Consolas,monospace;margin:8px 0;}

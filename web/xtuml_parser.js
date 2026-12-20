@@ -1,67 +1,129 @@
-// web/xtuml_parser.js — BP .xtuml text -> native {name,classes,relationships}
-function parseXtumlText(raw){
-  const strip = raw.replace(/\/\/[^\n]*/g,'');
-  const reWithin = /within\s+([^;]+?)\s+is/gi;
-  const reClass = /class\s+'?([^'\s]+)'?\s+is([\s\S]*?)end\s+class\s*;/gi;
-  const reAttr = /^\s*'?(\w+)'?\s*:\s*(\w+)\s*;/gim;
-  const reEventNum = /@event_num\((\d+)\)\s*\r?\n\s*(?:class\s+)?event\s+'?([^';\n\r]+)'?/gi;
-  const reEventSimple = /^\s*event\s+'?([^';\n\r]+)'?/gim;
-  const reState = /@state_num\((\d+)\)[^;]*\r?\n\s*@dialect\([^)]*\)\s*\r?\n\s*state\s+'?([^';\n\r]+)'?/gi;
-  const reTrans = /transition\s+'?([^'\s\[]+)'?\s*\[([^\]]+)\]\s*=>\s*'?([^'\s\r]+)'?\s*is/gi;
-  const rePkg = /package\s+'?([\w-]+)'?/gi;
-  let withins=[], m;
-  while((m=reWithin.exec(strip))!==null) withins.push(m[1].replace(/'/g,'').trim());
-  const lastWithin = withins[withins.length-1]||'';
-  const segs = lastWithin.split('::').map(s=>s.replace(/'/g,'').trim()).filter(Boolean);
-  const owner = segs[segs.length-1]||null;
-  const classes={};
-  let cm;
-  while((cm=reClass.exec(strip))!==null){
-    const cname=cm[1].replace(/'/g,'').trim(), body=cm[2];
-    const attrs=[];
-    let am; const aRe=new RegExp(reAttr.source,reAttr.flags);
-    while((am=aRe.exec(body))!==null) attrs.push({name:am[1],type:am[2],is_id:false});
-    if(!classes[cname]) classes[cname]={name:cname,attributes:attrs,events:[],states:[],transitions:[]};
-    else if(!classes[cname].attributes.length) classes[cname].attributes=attrs;
-  }
-  if(!Object.keys(classes).length && owner) classes[owner]={name:owner,attributes:[],events:[],states:[],transitions:[]};
-  const cls = owner ? classes[owner] : Object.values(classes)[0];
-  if(cls){
-    let em;
-    while((em=reEventNum.exec(strip))!==null){
-      const id=parseInt(em[1],10), name=em[2].replace(/'/g,'').trim();
-      if(!cls.events.some(e=>e.name===name)) cls.events.push({name,id});
-    }
-    let sm2; const sRe=new RegExp(reEventSimple.source,reEventSimple.flags);
-    while((sm2=sRe.exec(strip))!==null){
-      const name=sm2[1].replace(/'/g,'').trim();
-      if(!cls.events.some(e=>e.name===name)) cls.events.push({name,id:Math.max(0,...cls.events.map(e=>e.id))+1});
-    }
-    let sm;
-    while((sm=reState.exec(strip))!==null){
-      const num=parseInt(sm[1],10), name=sm[2].replace(/'/g,'').trim();
-      if(!cls.states.some(s=>s.name===name)) cls.states.push({name,id:num-1,is_initial:num===1});
-    }
-    let tm;
-    while((tm=reTrans.exec(strip))!==null){
-      const src=tm[1].replace(/'/g,'').trim(), evt=tm[2].replace(/'/g,'').trim(), dst=tm[3].replace(/'/g,'').trim();
-      cls.transitions.push({from:src,to:dst,event:evt});
-      if(!cls.events.some(e=>e.name===evt)) cls.events.push({name:evt,id:Math.max(0,...cls.events.map(e=>e.id))+1});
-      for(const sn of [src,dst]) if(!cls.states.some(s=>s.name===sn)) cls.states.push({name:sn,id:Math.max(-1,...cls.states.map(s=>s.id))+1,is_initial:false});
-    }
-    if(cls.states.length && !cls.states.some(s=>s.is_initial)) cls.states[0].is_initial=true;
-  }
-  let top='UnnamedModel'; let pm; rePkg.lastIndex=0;
-  while((pm=rePkg.exec(strip))!==null){ top=pm[1].replace(/'/g,'').trim(); break; }
-  if(top==='UnnamedModel' && segs.length) top=segs[0];
-  const outClasses=Object.values(classes).map(c=>{
-    const e={name:c.name,attributes:c.attributes};
-    if(c.events.length||c.states.length){
-      const sm={events:c.events,states:c.states,transitions:c.transitions};
-      if(c.states.length){ e.is_active=true; e.state_machine=sm; } else e.state_machine=sm;
-    }
-    return e;
-  });
-  return {name:top, classes:outClasses, relationships:[]};
+// BridgePoint textual persistence. Resolve declarations across all source files
+// before assigning implicit IDs or checking state and event references.
+function isXtumlText(text) {
+    return typeof text === 'string' && (/^\s*within\b/im.test(text) || /^\s*\/\/\s*BP\b/i.test(text));
 }
-function isXtumlText(s){ return typeof s==='string' && s.includes('persistence-version') && s.includes('within') && s.includes('BP '); }
+
+function parseXtumlText(text) {
+    return parseXtumlFiles([{name:'input.xtuml',content:text}]);
+}
+
+function parseXtumlFiles(files) {
+    const classes = new Map();
+    const origins = new Set();
+    const clean = value => value.trim().replace(/^'|'$/g,'');
+    const qualified = value => value.split('::').map(clean).join('::');
+    let location = '';
+
+    function fail(message) { throw Error(location + ' — ' + message); }
+    function owner(key) {
+        if (!key) fail('Deklarasi perilaku memerlukan kelas pemilik');
+        if (!classes.has(key)) classes.set(key, {name:key.split('::').at(-1), qualified_name:key,
+            attributes:[], operations:[], state_machine:{states:[],events:[],transitions:[]}});
+        return classes.get(key);
+    }
+    function merge(items, key, item) {
+        const old = items.find(candidate => candidate[key] === item[key]);
+        if (!old) { items.push(item); return; }
+        for (const [field,value] of Object.entries(item)) {
+            if (value === undefined || value === '') continue;
+            if (old[field] !== undefined && old[field] !== '' && JSON.stringify(old[field]) !== JSON.stringify(value))
+                fail('Konflik definisi ' + item[key] + ' pada ' + field);
+            old[field] = value;
+        }
+    }
+    function parameters(raw) {
+        if (!raw?.trim()) return [];
+        return raw.split(',').map(part => {
+            const match = part.trim().match(/^('?[\w ]+'?)\s*:\s*(\w+)$/);
+            if (!match) fail('Parameter tidak dikenali: ' + part);
+            return {name:clean(match[1]),type:match[2]};
+        });
+    }
+
+    for (const file of [...files].sort((a,b) => a.name.localeCompare(b.name))) {
+        let scope = '', classScope = '', annotations = {}, recognized = false;
+        const lines = file.content.replace(/\r\n?/g,'\n').split('\n');
+        for (let i=0;i<lines.length;i++) {
+            location = file.name + ':' + (i+1);
+            let line = lines[i].trim();
+            if (!line || line.startsWith('//')) continue;
+            line = line.replace(/\s+\/\/.*$/,'');
+            let match;
+            if ((match = line.match(/^@(\w+)\((.*?)\)\s*$/))) { annotations[match[1].toLowerCase()] = match[2].replace(/^"|"$/g,''); continue; }
+            if ((match = line.match(/^within\s+(.+?)\s+is$/i))) {
+                scope = qualified(match[1]); origins.add(scope.split('::')[0]); classScope=''; recognized=true; annotations={}; continue;
+            }
+            if (/^end\s+within\s*;/i.test(line)) { scope='';classScope='';continue; }
+            if ((match = line.match(/^class\s+('[^']+'|\w+)\s+is$/i))) {
+                const name = clean(match[1]);
+                classScope = scope.split('::').at(-1) === name ? scope : [scope,name].filter(Boolean).join('::');
+                const cls = owner(classScope);
+                if (annotations.key_letters) cls.key_letters = annotations.key_letters;
+                annotations={};recognized=true;continue;
+            }
+            if (/^end\s+class\s*;/i.test(line)) {classScope='';continue;}
+            const current = () => owner(classScope || scope);
+            if (classScope && (match=line.match(/^('[^']+'|\w+)\s*:\s*(\w+)\s*;$/))) {
+                merge(current().attributes,'name',{name:clean(match[1]),type:match[2],is_id:false});annotations={};continue;
+            }
+            const readBody = kind => {
+                const body=[];
+                const end = new RegExp('^\\s*end\\s+' + kind + '\\s*;','i');
+                while (++i<lines.length && !end.test(lines[i])) body.push(lines[i]);
+                if (i>=lines.length) fail('Blok ' + kind + ' belum ditutup');
+                return body.join('\n').trim();
+            };
+            if ((match=line.match(/^(?:class\s+)?event\s+('[^']+'|\w+)(?:\s*\((.*?)\))?\s*;$/i))) {
+                const event={name:clean(match[1]),parameters:parameters(match[2])};
+                if (annotations.event_num !== undefined) event.id=Number(annotations.event_num);
+                merge(current().state_machine.events,'name',event);
+            } else if ((match=line.match(/^state\s+('[^']+'|\w+)\s*(?:\(\s*\))?\s*(is|;)?$/i))) {
+                const state={name:clean(match[1])};
+                if (annotations.state_num !== undefined) {state.id=Number(annotations.state_num)-1;state.is_initial=state.id===0;}
+                if (match[2]?.toLowerCase()==='is') state.entry=readBody('state');
+                merge(current().state_machine.states,'name',state);
+            } else if ((match=line.match(/^transition\s+('[^']+'|\w+)\s*\[([^\]]+)\]\s*=>\s*('[^']+'|\w+)\s*(is|;)\s*$/i))) {
+                const transition={from:clean(match[1]),event:clean(match[2]),to:clean(match[3])};
+                if (match[4].toLowerCase()==='is') transition.effect=readBody('transition');
+                current().state_machine.transitions.push(transition);
+            } else if ((match=line.match(/^(?:class\s+)?operation\s+('[^']+'|\w+)\s*\((.*?)\)\s*(?:return(?:s)?\s+(\w+))?\s*(is|;)\s*$/i))) {
+                const op={name:clean(match[1]),parameters:parameters(match[2]),return_type:match[3] || 'void'};
+                if(match[4].toLowerCase()==='is')op.body=readBody('operation');
+                merge(current().operations,'name',op);
+            } else if (/^(?:end\s+)?(?:package|component|model)\b/i.test(line)) {
+                recognized=true;
+            } else fail('Deklarasi xtUML tidak dikenali: ' + line);
+            recognized=true; annotations={};
+        }
+        if (!recognized) fail('Format xtUML tidak dikenali');
+    }
+    for (const cls of classes.values()) {
+        location=cls.qualified_name;
+        const sm=cls.state_machine;
+        for (const [items,start] of [[sm.states,0],[sm.events,1]]) {
+            const ids = new Set();
+            for (const item of items) if (item.id!==undefined) {
+                if (!Number.isInteger(item.id) || ids.has(item.id)) fail('Nomor ganda atau tidak valid pada ' + item.name);
+                ids.add(item.id);
+            }
+            let id=start;
+            for (const item of items) if(item.id===undefined) {
+                while(ids.has(id)) id++;
+                item.id=id; ids.add(id++);
+            }
+            items.sort((a,b)=>a.id-b.id);
+        }
+        for (const tr of sm.transitions) {
+            if (!sm.events.some(event=>event.name===tr.event)) fail('Event tidak dikenal: ' + tr.event);
+            for (const name of [tr.from,tr.to]) if (!sm.states.some(state=>state.name===name)) fail('State tidak dikenal: ' + name);
+        }
+        if (sm.states.length) {
+            cls.is_active=true;
+            if (!sm.states.some(state=>state.is_initial)) sm.states[0].is_initial=true;
+        } else if (!sm.events.length) delete cls.state_machine;
+    }
+    if (!classes.size) fail('Tidak ada deklarasi kelas');
+    return {name:[...origins].sort().join(' + ') || 'UnnamedModel',classes:[...classes.values()],relationships:[]};
+}
+if (typeof module !== 'undefined') module.exports={parseXtumlText,parseXtumlFiles,isXtumlText};

@@ -114,7 +114,7 @@ class CompilerTests {
             name: "Test",
             classes: [{
                 name: "Door",
-                attributes: [],
+                attributes: [{name:"locked",type:"bool"}],
                 operations: [{
                     name: "lock",
                     return_type: "void",
