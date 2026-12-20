@@ -33,6 +33,7 @@ htmlcov/
 *.elf
 *.hex
 *.map
+*.md
 
 # === OS / Editor ===
 .DS_Store
