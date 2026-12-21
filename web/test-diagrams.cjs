@@ -2,7 +2,50 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {resolveDiagramClass,diagramMachines,layoutStateMachine} = require('./state-diagram');
 const {parseXtumlFiles} = require('./xtuml_parser');
-const {parseXmlOrXmiToModel,modelToXmlXmi} = require('./compiler');
+const {_normalizeXtuml,parseXmlOrXmiToModel,modelToXmlXmi} = require('./compiler');
+
+function pathSegments(path) {
+    const tokens=path.match(/[MHV]|-?(?:\d+\.?\d*|\.\d+)/g)||[];
+    const segments=[];
+    let x=0,y=0;
+    for(let i=0;i<tokens.length;){
+        const command=tokens[i++];
+        if(command==='M'){x=Number(tokens[i++]);y=Number(tokens[i++]);continue;}
+        const next=Number(tokens[i++]);
+        const point=command==='H'?{x:next,y}:{x,y:next};
+        segments.push({x1:x,y1:y,x2:point.x,y2:point.y});
+        x=point.x;y=point.y;
+    }
+    return segments;
+}
+
+function segmentCrossesInterior(segment,box) {
+    if(segment.y1===segment.y2)
+        return segment.y1>box.y+0.1 && segment.y1<box.y+box.h-0.1 &&
+            Math.max(Math.min(segment.x1,segment.x2),box.x)<Math.min(Math.max(segment.x1,segment.x2),box.x+box.w)-0.1;
+    return segment.x1>box.x+0.1 && segment.x1<box.x+box.w-0.1 &&
+        Math.max(Math.min(segment.y1,segment.y2),box.y)<Math.min(Math.max(segment.y1,segment.y2),box.y+box.h)-0.1;
+}
+
+function segmentsConflict(a,b,clearance=5) {
+    const ah=a.y1===a.y2,bh=b.y1===b.y2;
+    if(ah&&bh)
+        return Math.abs(a.y1-b.y1)<clearance &&
+            Math.max(Math.min(a.x1,a.x2),Math.min(b.x1,b.x2))<=
+            Math.min(Math.max(a.x1,a.x2),Math.max(b.x1,b.x2))+clearance;
+    if(!ah&&!bh)
+        return Math.abs(a.x1-b.x1)<clearance &&
+            Math.max(Math.min(a.y1,a.y2),Math.min(b.y1,b.y2))<=
+            Math.min(Math.max(a.y1,a.y2),Math.max(b.y1,b.y2))+clearance;
+    const h=ah?a:b,v=ah?b:a;
+    return v.x1>=Math.min(h.x1,h.x2)-clearance && v.x1<=Math.max(h.x1,h.x2)+clearance &&
+        h.y1>=Math.min(v.y1,v.y2)-clearance && h.y1<=Math.max(v.y1,v.y2)+clearance;
+}
+
+function boxesOverlap(a,b,padding=0) {
+    return a.x<b.x+b.w+padding&&a.x+a.w>b.x-padding&&
+        a.y<b.y+b.h+padding&&a.y+a.h>b.y-padding;
+}
 test('XML menjaga aksi OAL, event berparameter, relasi, dan ID nol',()=>{
     const original=structuredClone(require('../examples/door_model.json'));
     original.enumerations=[{name:'Direction',values:['Left','Right']}];
@@ -46,12 +89,43 @@ test('panah awal, loop dan label mengikuti model',()=>{
     const cls=model.classes[1], sm=cls.state_machine, layout=layoutStateMachine(cls,sm);
     assert.equal(layout.initCircle.target,'Ready');
     assert.equal(layout.stateBoxes.length,2);
-    assert.equal(new Set(layout.transitions.map(edge=>edge.laneY)).size,3);
+    assert.equal(new Set(layout.transitions.map(edge=>edge.path)).size,3);
     const loop=layout.transitions.at(-1);
     assert.notEqual(loop.x1,loop.x2);
-    assert.equal(loop.label,'Tick [allowed] / count()');
+    assert.equal(loop.label,'Tick');
     assert.throws(()=>layoutStateMachine(cls,{states:sm.states.map(s=>({...s,is_initial:true}))}),/initial/);
     assert.throws(()=>layoutStateMachine(cls,{...sm,transitions:[{from:'Error',to:'Ready'}]}),/asal/);
+});
+test('transisi vending memakai jalur siku yang terpisah dan tidak memotong state',()=>{
+    const raw=JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname,'..','examples','xtuml_vending_full.json'),'utf8'));
+    const model=_normalizeXtuml(raw);
+    const cls=model.classes.find(item=>item.name==='VendingMachine');
+    const layout=layoutStateMachine(cls,cls.state_machine);
+    const routed=layout.transitions.map(edge=>({edge,segments:pathSegments(edge.path)}));
+    for(const {edge,segments} of routed){
+        assert.ok(segments.length>=1,edge.label+' has a complete route');
+        assert.ok(segments.every(segment=>segment.x1===segment.x2||segment.y1===segment.y2),edge.label+' is orthogonal');
+        for(const segment of segments) for(const box of layout.stateBoxes){
+            assert.equal(segmentCrossesInterior(segment,box),false,edge.label+' crosses state '+box.name);
+        }
+    }
+    for(let i=0;i<routed.length;i++) for(let j=i+1;j<routed.length;j++){
+        for(const a of routed[i].segments) for(const b of routed[j].segments)
+            assert.equal(segmentsConflict(a,b),false,
+                routed[i].edge.label+' overlaps/crosses '+routed[j].edge.label);
+    }
+    assert.equal(layout.labelBoxes.length,layout.transitions.length);
+    for(const label of layout.labelBoxes) {
+        assert.ok(label.x>=0&&label.y>=0&&label.x+label.w<=layout.width&&label.y+label.h<=layout.height,
+            label.id+' label is inside the diagram bounds');
+        for(const box of layout.stateBoxes)
+            assert.equal(boxesOverlap(label,box,4),false,label.id+' label overlaps '+box.name);
+    }
+    for(let i=0;i<layout.labelBoxes.length;i++) for(let j=i+1;j<layout.labelBoxes.length;j++)
+        assert.equal(boxesOverlap(layout.labelBoxes[i],layout.labelBoxes[j],5),false,
+            layout.labelBoxes[i].id+' label overlaps '+layout.labelBoxes[j].id);
+    assert.ok(layout.transitions.every(edge=>!edge.label.includes('/')),
+        'transition labels contain event names only');
 });
 test('impor multi-file menyimpan pemilik, parameter dan body',()=>{
     const files=['Door','Switch'].flatMap(name=>[

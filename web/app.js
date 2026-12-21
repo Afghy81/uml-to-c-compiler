@@ -1382,7 +1382,7 @@ function renderDrawioStateMachineSvg(model) {
     // External transitions, including self transitions, each have a routing lane.
     stmData.transitions.forEach(tr => {
         svgParts.push(
-            `<path fill="none" d="M ${tr.x1} ${tr.y1} V ${tr.laneY} H ${tr.x2} V ${tr.y2}" class="uml-state-transition" data-trans="${escapeHtml(tr.id)}" data-from="${escapeHtml(tr.from)}" data-to="${escapeHtml(tr.to)}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
+            `<path fill="none" d="${tr.path}" class="uml-state-transition" data-trans="${escapeHtml(tr.id)}" data-from="${escapeHtml(tr.from)}" data-to="${escapeHtml(tr.to)}" stroke="#333333" stroke-width="1.5" marker-end="url(#stmArrow)" />`
         );
     });
 
@@ -1406,10 +1406,7 @@ function renderDrawioStateMachineSvg(model) {
     // 5. Transition Labels (rendered above lines so always crisp and readable)
     stmData.transitions.forEach(tr => {
         svgParts.push(
-            `<g class="uml-edge-label">`,
-            `<rect x="${tr.lx.toFixed(1)}" y="${tr.ly.toFixed(1)}" width="${tr.lblW}" height="${tr.lblH}" rx="3" fill="#ffffff" stroke="#b7c4b5" stroke-width="1" />`,
-            `<text x="${(tr.lx + tr.lblW / 2).toFixed(1)}" y="${(tr.ly + 14).toFixed(1)}" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1a1a1a" text-anchor="middle">${escapeHtml(tr.label)}</text>`,
-            `</g>`
+            `<text class="uml-edge-label" x="${(tr.lx + tr.lblW / 2).toFixed(1)}" y="${(tr.ly + 14).toFixed(1)}" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1a1a1a" text-anchor="middle">${escapeHtml(tr.label)}</text>`
         );
     });
 
@@ -1494,8 +1491,8 @@ function verifyDrawioDiagrams(model, clsLayout, stmLayout) {
         sLayout.transitions.forEach(tr => {
             sLayout.stateBoxes.forEach(box => {
                 if (box.id === tr.from || box.id === tr.to) return;
-                const path = [[tr.x1,tr.y1],[tr.x1,tr.laneY],[tr.x2,tr.laneY],[tr.x2,tr.y2]];
-                if (path.slice(1).some(([x,y],i) => segmentIntersectsBox(...path[i],x,y,box,2))) {
+                if (tr.segments.some(segment => segmentIntersectsBox(
+                    segment.x1,segment.y1,segment.x2,segment.y2,box,2))) {
                     boxCollisions.push(`StateMachine ${tr.id} (${tr.from}->${tr.to}) intersects ${box.id}`);
                 }
             });
